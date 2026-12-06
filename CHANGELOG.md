@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## 2026-12-01
+
+### Changed
+- `src/components/Karman_o_meter/KarmanOMeter.jsx`: Enhanced the KarmanOMeter component with new features and improvements for better user interaction and data handling. Added backend integration to analyse resume against job description.
+- `src/components/ROMComps/InputFields/FileEntry.jsx`: Updated FileEntry component to support additional file input functionalities and improved validation.
+- `src/components/ROMComps/InputFields/TextAreaEntry.jsx`: Refined TextAreaEntry component for better usability and text input handling.
+- `src/components/Karman_o_meter/ROMComps/Submitted.jsx`: Fixed minor issues in the Submitted component to ensure proper rendering of submitted content. Enhanced to display analysis results from backend.
+- `src/components/Karman_o_meter/ROMComps/Submitted/MissingKeywords.jsx`: Improved MissingKeywords component to provide clearer feedback when keywords are missing. Now properly consumes data from ROMContext.
+- `src/components/Karman_o_meter/ROMComps/Submitted/MissingSkills.jsx`: Enhanced MissingSkills component to better highlight missing skills and guide users on how to address them. Now properly consumes data from ROMContext.
+- `src/components/Navbar.jsx`: Updated Navbar component with new navigation options and improved styling for a more intuitive user experience.
+
+## 2026-12-02
+
+### UI Enhancements
+
+#### Submitted Component
+- **Scrollable Container**: Added a scrollable container with hidden scrollbars to prevent overflow issues. The container now has a maximum width and height to ensure proper layout on all screen sizes.
+- **Button Layout**: Replaced the single button at the bottom with two buttons:
+  - "Take me to Resume Builder" (redirects to `/create_resume/personal_details`)
+  - "Share Output" (placeholder for sharing functionality)
+- **State Management**: Implemented state management to track the analyzing process. The component now simulates a 3-second analysis delay for a smoother user experience.
+
+#### StatusState Component
+- **Buffering Symbol**: Added a buffering symbol that pulses during the analysis process to provide visual feedback to users.
+- **Transitions**: Enhanced transitions with smooth animations for state changes (e.g., "Analysing..." to "Done!").
+
+#### ResumeMeter Component
+- **Animated Score Counter**: Implemented an animated score counter that increments smoothly from 0 to the calculated value. The animation runs over 2 seconds for a polished effect.
+- **Needle Animation**: Enhanced the meter needle to rotate smoothly to its final position, providing visual feedback during the analysis process.
+- **State Awareness**: The component now reacts to the analyzing state, resetting animations when analysis begins and playing them when analysis completes.
+
+#### CSS Enhancements
+- **Animations**: Added new CSS animations for buffering symbols and transitions. The `bufferingPulse` animation provides a smooth pulsing effect during analysis.
+- **Transitions**: Enhanced global transition properties to ensure consistent and smooth animations across the application.
+- **Scroll Behavior**: Improved scroll behavior with smooth scrolling enabled for better user experience.
+
+### Technical Details
+- **State Management**: Used React's `useState` and `useEffect` hooks to manage component state and lifecycle.
+- **Animations**: Implemented CSS-based animations for smooth transitions and visual feedback.
+- **Responsive Design**: Ensured the layout remains responsive across different screen sizes with proper alignment and spacing.
+
+### User Experience Improvements
+- **Visual Feedback**: Users now receive clear visual feedback during the analysis process, including a pulsing buffering symbol and animated meter needle.
+- **Smooth Transitions**: All UI elements transition smoothly between states, reducing jarring visual changes.
+- **Professional Appearance**: The overall design is more polished and professional, with attention to detail in animations and layouts.
+
+### Backend Integration
+- The backend API at `http://localhost:8000/analyse` is now fully integrated with the frontend. When the 'Analyse Resume' button is pressed, it sends the resume file and job description to the backend, which returns analysis results including:
+  - Primary and secondary scores (cosine and coverage)
+  - Matched skills
+  - Missing skills
+  - Missing keywords
+- The frontend components now properly consume this data through the ROMContext and display relevant information to the user.
+
+### Technical Details
+- Backend uses FastAPI with CORS configured for localhost development
+- Resume analysis pipeline includes PDF extraction, text cleaning, scoring, and keyword gap analysis
+- Frontend handles form validation before submitting to backend
+- Processing state is managed to provide feedback during analysis
+- Analysis results are stored in context and displayed across multiple components
