@@ -20,6 +20,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 CV_PATH1 = "VyaparDock_Backend/pipeline/testcv/Resume Anshuman updated.pdf"
 CV_PATH2 = "VyaparDock_Backend/pipeline/testcv/23CHB0A03-CV.pdf"
+CV_PATH3 = "VyaparDock_Backend/pipeline/testcv/my_resume (1).pdf"
+# The file that i had made using my website does not have any recognisable text.
 
 JD_TEXT = """
 We are hiring a Data Analyst Intern. You will analyse business data using Python and SQL,
@@ -36,7 +38,7 @@ Requirements:
 
 
 ## Step 1: Extract the text from the PDF
-with open(CV_PATH1, "rb") as f:
+with open(CV_PATH3, "rb") as f:
     file_bytes1 = f.read()
 
 resume_text = extract_text_from_pdf(file_bytes1)

@@ -14,17 +14,21 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from pipeline.step4_keywordGap import analyze_keyword_gaps
 from pipeline.step1_pdfExtractor import extract_text_from_pdf
-from pipeline.step5_schemas import AnalyseResponse, ErrorResponse, HealthResponse, ScoringMethod
+from pipeline.step5_schemas import (
+    AnalyseResponse,
+    ErrorResponse,
+    HealthResponse,
+    ScoringMethod,
+)
 from pipeline.step3_scorer import APPROVED_SKILLS, compute_score
 from pipeline.step2_textCleaner import clean_text
-
 
 _MAX_PDF_BYTES = 5 * 1024 * 1024
 _ALLOWED_PDF_CONTENT_TYPES = frozenset(
     {"application/pdf", "application/octet-stream"}
-)
+)  # types of files accepted, octet-stream is a generic 'binary file' label that some browsers send for pdfs.
 
-app = FastAPI(
+app = FastAPI(  # creation of the application.
     title="Karmanometer API",
     description="Resume-to-Job-Description matching and keyword gap analysis API.",
     version="1.0.0",
@@ -33,21 +37,26 @@ app = FastAPI(
 _allowed_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
-]
+]  # The sites that are allowed to call the API.
+
 _frontend_origin = os.getenv("FRONTEND_ORIGIN")
 if _frontend_origin and _frontend_origin not in _allowed_origins:
     _allowed_origins.append(_frontend_origin)
 
+# Locally the variable isn’t set, so only the two localhost origins are allowed.
+# In production you set FRONTEND_ORIGIN=https://vyapar-dock.vercel.app in the host’s settings (Render, Railway and so on). The code then adds that URL to the allowed CORS origins, so you don’t edit and recommit the code for each environment.
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
-    allow_credentials=True,
+    allow_credentials=True,  # needed for cookies
     allow_methods=["*"],
     allow_headers=["*"],
-)
+)  # Wraps every response with headers that tell the browser which sites may call this API.
 
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
+# like a hello world route, makes sure that our app is live and working.
 async def health() -> HealthResponse:
     """Report API health and the number of active taxonomy skills."""
     return HealthResponse(status="ok", skills_loaded=len(APPROVED_SKILLS))
@@ -138,8 +147,13 @@ async def analyse_resume(
             detail="Job description contains no valid text after cleaning.",
         )
 
-    cosine_score = compute_score(cleaned_resume, cleaned_jd, method="cosine")
-    coverage_score = compute_score(cleaned_resume, cleaned_jd, method="coverage")
+    try:
+        cosine_score = compute_score(cleaned_resume, cleaned_jd, method="cosine")
+        coverage_score = compute_score(cleaned_resume, cleaned_jd, method="coverage")
+        gap_report = analyze_keyword_gaps(cleaned_resume, cleaned_jd)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     if scoring_method == "cosine":
         primary_score = cosine_score
         secondary_score = coverage_score
@@ -147,7 +161,6 @@ async def analyse_resume(
         primary_score = coverage_score
         secondary_score = cosine_score
 
-    gap_report = analyze_keyword_gaps(cleaned_resume, cleaned_jd)
     matched_skills = gap_report.get("matched_skills", [])
     missing_skills = gap_report.get("missing_skills", [])
     missing_keywords = gap_report.get("missing_keywords", [])

@@ -15,9 +15,9 @@ import re
 import sys
 from typing import Sequence
 
-try:
-    from step3_scorer import APPROVED_SKILLS, extract_skills
-except ImportError:  # Support direct execution as ``python keyword_gap.py``.
+if __package__:
+    from .step3_scorer import APPROVED_SKILLS, extract_skills
+else:
     from step3_scorer import APPROVED_SKILLS, extract_skills
 
 try:
