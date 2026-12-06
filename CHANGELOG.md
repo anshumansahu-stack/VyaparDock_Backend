@@ -62,3 +62,12 @@ All notable changes to this project will be documented in this file.
 - Frontend handles form validation before submitting to backend
 - Processing state is managed to provide feedback during analysis
 - Analysis results are stored in context and displayed across multiple components
+
+## [2026-12-06] - Backend: Expand Diagnostic Score & Skill/Keyword Gap Payload
+- **Files Modified:** `main.py`, `pipeline\step5_schemas.py`, `pipeline\step3_scorer.py`, `pipeline\step4_keywordGap.py`, `pipeline\test.py`
+- **Changes Made:**
+  - `main.py`: Added optional `job_title` form field to `/analyse`; compute both cosine and coverage scores, matched/missing skills and keywords, summary counts, and job title (form override or heuristic extraction); return the expanded diagnostic payload in `AnalyseResponse`.
+  - `pipeline\step5_schemas.py`: Added `DiagnosticScores` and `DiagnosticSummary` models; added `matched_keywords`, `scores`, `summary_counts`, and `job_title` fields to `AnalyseResponse` while keeping all existing fields for backward compatibility.
+  - `pipeline\step3_scorer.py`: Added `scale_score` helper to scale 0-10 scores to 0-100 (clamped, rounded to one decimal).
+  - `pipeline\step4_keywordGap.py`: `analyze_keyword_gaps` now also returns `matched_keywords`; keyword lists are deduplicated and complete (no top-k truncation).
+  - `pipeline\test.py`: Updated stepwise assertions to validate the new diagnostic payload fields (scores, matched/missing skills and keywords, summary_counts, job_title) without creating new functions.
