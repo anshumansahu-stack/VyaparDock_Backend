@@ -211,13 +211,14 @@ def _rank_missing_keywords(
     cleaned_resume: str,
     cleaned_jd: str,
     skills: set[str],
-    top_k_keywords: int,
 ) -> list[str]:
-    """Select absent, non-skill JD terms while collapsing redundant phrases."""
-    if top_k_keywords == 0:
-        return []
+    """Select absent, non-skill JD terms while collapsing redundant phrases.
 
-    resume_tokens = [token.casefold() for token in _TOKEN_RE.findall(cleaned_resume)]
+    Terms whose n-gram appears in the resume are kept here too; the caller
+    classifies them as matched keywords. The returned list contains every
+    selected keyword (no top-k truncation) with duplicates removed.
+    """
+
     skill_component_tokens = _skill_surface_tokens(cleaned_jd, skills)
     selected_scores: dict[str, float] = {}
 
@@ -232,8 +233,6 @@ def _rank_missing_keywords(
         ):
             continue
         if _is_skill_related_candidate(term, skill_component_tokens):
-            continue
-        if _contains_ngram(resume_tokens, phrase_tokens):
             continue
 
         if len(phrase_tokens) == 1:
@@ -251,13 +250,13 @@ def _rank_missing_keywords(
 
         selected_scores[term] = score
 
-    return list(selected_scores)[:top_k_keywords]
+    return list(selected_scores)
 
 
 def analyze_keyword_gaps(
     cleaned_resume: str,
     cleaned_jd: str,
-    top_k_keywords: int = 15,
+    top_k_keywords: int | None = None,
 ) -> dict[str, list[str]]:
     """Return missing/matched skills and missing contextual JD keywords.
 
@@ -268,28 +267,31 @@ def analyze_keyword_gaps(
     Args:
         cleaned_resume: Normalized resume text.
         cleaned_jd: Normalized job-description text.
-        top_k_keywords: Maximum number of contextual terms to return.
+        top_k_keywords: Deprecated; accepted for backward compatibility but
+            ignored, because keyword lists are complete (no truncation).
 
     Returns:
-        A dictionary with ``missing_skills``, ``matched_skills``, and
-        ``missing_keywords`` lists.
+        A dictionary with ``missing_skills``, ``matched_skills``,
+        ``matched_keywords``, and ``missing_keywords`` lists. All lists are
+        deduplicated and default to empty lists.
 
     Raises:
         TypeError: If either text input is not a string or ``top_k_keywords``
-            is not a non-negative integer.
+            is not ``None`` or a non-negative integer.
     """
     if not isinstance(cleaned_resume, str) or not isinstance(cleaned_jd, str):
         raise TypeError("cleaned_resume and cleaned_jd must both be strings")
-    if (
+    if top_k_keywords is not None and (
         isinstance(top_k_keywords, bool)
         or not isinstance(top_k_keywords, int)
         or top_k_keywords < 0
     ):
-        raise TypeError("top_k_keywords must be a non-negative integer")
+        raise TypeError("top_k_keywords must be a non-negative integer or None")
 
     empty_result = {
         "missing_skills": [],
         "matched_skills": [],
+        "matched_keywords": [],
         "missing_keywords": [],
     }
     if not cleaned_jd.strip():
@@ -331,15 +333,26 @@ def analyze_keyword_gaps(
         for skill in ordered_unique_skills
         if skill in resume_skill_set or skill in non_boilerplate_missing_skills
     }
-    missing_keywords = _rank_missing_keywords(
+    keyword_terms = _rank_missing_keywords(
         cleaned_resume,
         cleaned_jd,
         skills_for_keyword_filter,
-        top_k_keywords,
     )
+    resume_tokens = [token.casefold() for token in _TOKEN_RE.findall(cleaned_resume)]
+    matched_keywords: list[str] = []
+    missing_keywords: list[str] = []
+    for term in keyword_terms:
+        phrase_tokens = tuple(token.casefold() for token in term.split())
+        if _contains_ngram(resume_tokens, phrase_tokens):
+            target = matched_keywords
+        else:
+            target = missing_keywords
+        if term not in target:
+            target.append(term)
     return {
-        "missing_skills": missing_skills,
-        "matched_skills": matched_skills,
+        "missing_skills": list(dict.fromkeys(missing_skills)),
+        "matched_skills": list(dict.fromkeys(matched_skills)),
+        "matched_keywords": matched_keywords,
         "missing_keywords": missing_keywords,
     }
 

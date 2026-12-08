@@ -16,6 +16,47 @@ ScoringMethod = Literal["cosine", "coverage"]
 """Supported scoring formulas selectable by the API client."""
 
 
+class DiagnosticScores(BaseModel):
+    """Scaled 0-100 diagnostic scores for both scoring formulas."""
+
+    cosine: float = Field(
+        ge=0.0,
+        le=100.0,
+        description="TF-IDF cosine score scaled to the 0.0-100.0 range.",
+    )
+    coverage: float = Field(
+        ge=0.0,
+        le=100.0,
+        description="Log-weighted coverage score scaled to the 0.0-100.0 range.",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"cosine": 72.0, "coverage": 82.0}
+        }
+    )
+
+
+class DiagnosticSummary(BaseModel):
+    """Counts summarizing the job description skill sets."""
+
+    total_jd_skills: int = Field(
+        ge=0,
+        description="Total number of recognized skills in the job description.",
+    )
+    matched_jd_skills: int = Field(
+        ge=0,
+        description="Number of job description skills matched in the resume.",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"total_jd_skills": 4, "matched_jd_skills": 2}
+        }
+    )
+
+
+
 class AnalyseResponse(BaseModel):
     """Validated JSON payload returned after resume-to-JD analysis.
 
@@ -61,6 +102,27 @@ class AnalyseResponse(BaseModel):
             "missing from the resume."
         ),
     )
+    matched_keywords: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Important non-skill contextual terms from the job description "
+            "that are present in the resume."
+        ),
+    )
+    scores: DiagnosticScores = Field(
+        default_factory=lambda: DiagnosticScores(cosine=0.0, coverage=0.0),
+        description="Both scoring metrics scaled to the 0.0-100.0 range.",
+    )
+    summary_counts: DiagnosticSummary = Field(
+        default_factory=lambda: DiagnosticSummary(
+            total_jd_skills=0, matched_jd_skills=0
+        ),
+        description="Summary counts of job description skills.",
+    )
+    job_title: str | None = Field(
+        default=None,
+        description="Job title used for the analysis (form override or heuristic).",
+    )
     jd_skill_count: int = Field(
         ...,
         ge=0,
@@ -90,7 +152,11 @@ class AnalyseResponse(BaseModel):
                 "scoring_method": "cosine",
                 "matched_skills": ["python", "sql"],
                 "missing_skills": ["docker"],
+                "matched_keywords": ["reporting"],
                 "missing_keywords": ["pipelines", "stakeholders"],
+                "scores": {"cosine": 74.0, "coverage": 67.0},
+                "summary_counts": {"total_jd_skills": 3, "matched_jd_skills": 2},
+                "job_title": "Data Analyst",
                 "jd_skill_count": 3,
                 "matched_skill_count": 2,
                 "resume_char_count": 3420,

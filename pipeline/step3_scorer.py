@@ -245,6 +245,21 @@ def compute_score(
     return round(max(0.0, min(10.0, raw_score * 10.0)), 1)
 
 
+def scale_score(score_0_to_10: float) -> float:
+    """Scale a 0-10 score to the 0-100 range.
+
+    Args:
+        score_0_to_10: A score on the inclusive 0.0-10.0 scale (as returned
+            by :func:`compute_score`).
+
+    Returns:
+        The score scaled by 10, rounded to one decimal place and clamped
+        to the inclusive range 0.0-100.0.
+    """
+    scaled = round(float(score_0_to_10) * 10.0, 1)
+    return max(0.0, min(100.0, scaled))
+
+
 def _run_self_tests() -> None:
     """Run deterministic API checks used by the standalone CLI entry point."""
     assert extract_skills("amazon web services python") == [
@@ -267,6 +282,11 @@ def _run_self_tests() -> None:
     else:
         raise AssertionError("JD without approved skills should raise ValueError")
     assert compute_score("banana", "python sql") == 0.0
+    assert scale_score(7.2) == 72.0
+    assert scale_score(10.0) == 100.0
+    assert scale_score(0.0) == 0.0
+    assert scale_score(-1.0) == 0.0
+    assert scale_score(12.0) == 100.0
 
 
 def _read_cli_text(value: str | None, file_path: Path | None, label: str) -> str | None:

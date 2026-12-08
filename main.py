@@ -8,6 +8,7 @@ analysis to the standalone pipeline modules.
 from __future__ import annotations
 
 import os
+import re
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,17 +17,46 @@ from pipeline.step4_keywordGap import analyze_keyword_gaps
 from pipeline.step1_pdfExtractor import extract_text_from_pdf
 from pipeline.step5_schemas import (
     AnalyseResponse,
+    DiagnosticScores,
+    DiagnosticSummary,
     ErrorResponse,
     HealthResponse,
     ScoringMethod,
 )
-from pipeline.step3_scorer import APPROVED_SKILLS, compute_score
+from pipeline.step3_scorer import APPROVED_SKILLS, compute_score, scale_score
 from pipeline.step2_textCleaner import clean_text
 
 _MAX_PDF_BYTES = 5 * 1024 * 1024
 _ALLOWED_PDF_CONTENT_TYPES = frozenset(
     {"application/pdf", "application/octet-stream"}
 )  # types of files accepted, octet-stream is a generic 'binary file' label that some browsers send for pdfs.
+
+def _dedupe(items: list[str]) -> list[str]:
+    """Return items with duplicates removed, preserving first-seen order."""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
+def _guess_job_title(cleaned_jd: str) -> str:
+    """Best-effort job title extraction from the cleaned JD text."""
+    match = re.search(
+        r"\b(?:hiring|seeking|role of|position of)\s+(?:a|an|the)\s+([A-Za-z][A-Za-z0-9 &,\-]*)",
+        cleaned_jd,
+        re.IGNORECASE,
+    )
+    if match:
+        return match.group(1).strip()
+    tokens = cleaned_jd.split()
+    for index in range(len(tokens) - 1):
+        if tokens[index][:1].isupper() and tokens[index + 1][:1].isupper():
+            return " ".join(tokens[index : index + 2])
+    return "Data Analyst"
+
 
 app = FastAPI(  # creation of the application.
     title="Karmanometer API",
@@ -83,6 +113,10 @@ async def analyse_resume(
     scoring_method: ScoringMethod = Form(
         "cosine",
         description="Primary scoring formula ('cosine' or 'coverage').",
+    ),
+    job_title: str | None = Form(
+        None,
+        description="Optional job title override; extracted from the JD if omitted.",
     ),
 ) -> AnalyseResponse:
     """Analyze an uploaded resume PDF against a submitted job description."""
@@ -161,11 +195,15 @@ async def analyse_resume(
         primary_score = coverage_score
         secondary_score = cosine_score
 
-    matched_skills = gap_report.get("matched_skills", [])
-    missing_skills = gap_report.get("missing_skills", [])
-    missing_keywords = gap_report.get("missing_keywords", [])
+    matched_skills = _dedupe(gap_report.get("matched_skills") or [])
+    missing_skills = _dedupe(gap_report.get("missing_skills") or [])
+    matched_keywords = _dedupe(gap_report.get("matched_keywords") or [])
+    missing_keywords = _dedupe(gap_report.get("missing_keywords") or [])
     matched_skill_count = len(matched_skills)
     jd_skill_count = matched_skill_count + len(missing_skills)
+
+    if not job_title or not job_title.strip():
+        job_title = _guess_job_title(cleaned_jd)
 
     return AnalyseResponse(
         score=primary_score,
@@ -173,7 +211,17 @@ async def analyse_resume(
         scoring_method=scoring_method,
         matched_skills=matched_skills,
         missing_skills=missing_skills,
+        matched_keywords=matched_keywords,
         missing_keywords=missing_keywords,
+        scores=DiagnosticScores(
+            cosine=scale_score(cosine_score),
+            coverage=scale_score(coverage_score),
+        ),
+        summary_counts=DiagnosticSummary(
+            total_jd_skills=jd_skill_count,
+            matched_jd_skills=matched_skill_count,
+        ),
+        job_title=job_title,
         jd_skill_count=jd_skill_count,
         matched_skill_count=matched_skill_count,
         resume_char_count=len(resume_text),

@@ -12,15 +12,21 @@ from main import app
 from pydantic import ValidationError
 from step1_pdfExtractor import extract_text_from_pdf
 from step2_textCleaner import clean_text
-from step3_scorer import compute_score
+from step3_scorer import compute_score, scale_score
 from step4_keywordGap import analyze_keyword_gaps
-from step5_schemas import AnalyseResponse, ErrorResponse, HealthResponse
+from step5_schemas import (
+    AnalyseResponse,
+    DiagnosticScores,
+    DiagnosticSummary,
+    ErrorResponse,
+    HealthResponse,
+)
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-CV_PATH1 = "VyaparDock_Backend/pipeline/testcv/Resume Anshuman updated.pdf"
-CV_PATH2 = "VyaparDock_Backend/pipeline/testcv/23CHB0A03-CV.pdf"
-CV_PATH3 = "VyaparDock_Backend/pipeline/testcv/my_resume (1).pdf"
+CV_PATH1 = "pipeline/testcv/Resume Anshuman updated.pdf"
+CV_PATH2 = "pipeline/testcv/23CHB0A03-CV.pdf"
+CV_PATH3 = "pipeline/testcv/my_resume (1).pdf"
 # The file that i had made using my website does not have any recognisable text.
 
 JD_TEXT = """
@@ -38,7 +44,7 @@ Requirements:
 
 
 ## Step 1: Extract the text from the PDF
-with open(CV_PATH3, "rb") as f:
+with open(CV_PATH1, "rb") as f:
     file_bytes1 = f.read()
 
 resume_text = extract_text_from_pdf(file_bytes1)
@@ -91,7 +97,7 @@ print(f"score (0-10): {score}")
 gap_report = analyze_keyword_gaps(cleaned_resume, cleaned_jd)
 
 assert isinstance(gap_report, dict), "Step 4 failed: output is not a dict"
-for key in ("matched_skills", "missing_skills", "missing_keywords"):
+for key in ("matched_skills", "missing_skills", "matched_keywords", "missing_keywords"):
     assert key in gap_report and isinstance(gap_report[key], list), f"Step 4 failed: invalid '{key}'"
 
 print("\n===== STEP 4: KEYWORD & SKILL GAP =====")
@@ -117,7 +123,17 @@ def test_step5_schemas(
         scoring_method="cosine",
         matched_skills=matched,
         missing_skills=missing,
+        matched_keywords=gaps.get("matched_keywords", []),
         missing_keywords=gaps["missing_keywords"],
+        scores=DiagnosticScores(
+            cosine=scale_score(primary_score),
+            coverage=scale_score(secondary_score),
+        ),
+        summary_counts=DiagnosticSummary(
+            total_jd_skills=len(matched) + len(missing),
+            matched_jd_skills=len(matched),
+        ),
+        job_title="Data Analyst",
         jd_skill_count=len(matched) + len(missing),
         matched_skill_count=len(matched),
         resume_char_count=len(raw_resume),
@@ -129,6 +145,11 @@ def test_step5_schemas(
     assert serialized["secondary_score"] == secondary_score, "Step 5 failed: secondary_score mismatch"
     assert serialized["jd_skill_count"] == len(matched) + len(missing), "Step 5 failed: jd_skill_count mismatch"
     assert serialized["matched_skill_count"] == len(matched), "Step 5 failed: matched_skill_count mismatch"
+    assert isinstance(serialized["matched_keywords"], list), "Step 5 failed: matched_keywords invalid"
+    assert isinstance(serialized["missing_keywords"], list), "Step 5 failed: missing_keywords invalid"
+    assert set(serialized["scores"]) == {"cosine", "coverage"}, "Step 5 failed: scores invalid"
+    assert set(serialized["summary_counts"]) == {"total_jd_skills", "matched_jd_skills"}, "Step 5 failed: summary_counts invalid"
+    assert serialized["job_title"] == "Data Analyst", "Step 5 failed: job_title mismatch"
 
     health = HealthResponse(status="ok", skills_loaded=506)
     assert health.status == "ok" and health.skills_loaded == 506, "Step 5 failed: HealthResponse invalid"
@@ -177,6 +198,14 @@ def test_step6_fastapi_endpoints(pdf_bytes: bytes, jd_text: str) -> None:
     assert cosine_json["scoring_method"] == "cosine"
     assert cosine_json["score"] == score
     assert cosine_json["secondary_score"] == coverage_score
+    assert set(cosine_json["scores"]) == {"cosine", "coverage"}
+    assert cosine_json["scores"]["cosine"] == scale_score(score)
+    assert cosine_json["scores"]["coverage"] == scale_score(coverage_score)
+    assert isinstance(cosine_json["matched_keywords"], list)
+    assert isinstance(cosine_json["missing_keywords"], list)
+    assert cosine_json["summary_counts"]["total_jd_skills"] == cosine_json["jd_skill_count"]
+    assert cosine_json["summary_counts"]["matched_jd_skills"] == cosine_json["matched_skill_count"]
+    assert isinstance(cosine_json["job_title"], str)
 
     # 3. Verify POST /analyse (coverage mode swaps primary and secondary scores)
     cov_res = client.post(

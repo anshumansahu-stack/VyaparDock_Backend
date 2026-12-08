@@ -71,3 +71,9 @@ All notable changes to this project will be documented in this file.
   - `pipeline\step3_scorer.py`: Added `scale_score` helper to scale 0-10 scores to 0-100 (clamped, rounded to one decimal).
   - `pipeline\step4_keywordGap.py`: `analyze_keyword_gaps` now also returns `matched_keywords`; keyword lists are deduplicated and complete (no top-k truncation).
   - `pipeline\test.py`: Updated stepwise assertions to validate the new diagnostic payload fields (scores, matched/missing skills and keywords, summary_counts, job_title) without creating new functions.
+
+## [2026-12-08] - Backend: Expand Score & Skill Diagnostic Payload
+
+- **Files Modified:** `main.py`, `pipeline\step5_schemas.py`, `pipeline\step3_scorer.py`, `pipeline\step4_keywordGap.py`, `pipeline\test.py`
+- **Changes Made:**
+  - Added dual `scores` (`cosine` and `coverage`), `matched_skills`, `matched_keywords`, and `summary_counts` to the response payload while keeping existing routes unchanged.
