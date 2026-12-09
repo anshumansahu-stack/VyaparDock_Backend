@@ -1,8 +1,12 @@
 """FastAPI application entry point for the Karmanometer resume analyzer.
 
-The ``/analyse`` endpoint accepts a PDF upload and a job description as
+The analysis endpoint accepts a PDF upload and a job description as
 multipart form fields, then delegates extraction, cleaning, scoring, and gap
-analysis to the standalone pipeline modules.
+analysis to the standalone pipeline modules. It is served under three paths:
+
+- ``/analyse`` (legacy name, kept for backward compatibility)
+- ``/karman_o_meter`` (what the frontend ``config.karmanMeterEndpoint`` calls in dev)
+- ``/api/karman_o_meter`` (what the frontend calls in production behind the ``/api`` proxy)
 """
 
 from __future__ import annotations
@@ -94,6 +98,24 @@ async def health() -> HealthResponse:
 
 @app.post(
     "/analyse",
+    response_model=AnalyseResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+    tags=["Analysis"],
+)
+@app.post(
+    "/karman_o_meter",
+    response_model=AnalyseResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+    tags=["Analysis"],
+)
+@app.post(
+    "/api/karman_o_meter",
     response_model=AnalyseResponse,
     responses={
         400: {"model": ErrorResponse},
