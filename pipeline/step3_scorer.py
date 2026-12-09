@@ -24,8 +24,8 @@ except ImportError:  # Keep module importable in minimal isolated environments.
 
 
 _MODULE_DIR = Path(__file__).resolve().parent
-_SKILL_TERMS_PATH = _MODULE_DIR.parent / "pipeline" / "skillWords" / "skill_terms.json"
-_EXTRA_SKILL_TERMS_PATH = _MODULE_DIR / "skill_terms_extra.json"
+_SKILL_TERMS_PATH = _MODULE_DIR / "skillWords" / "skill_terms.json"
+_EXTRA_SKILL_TERMS_PATH = _MODULE_DIR / "skillWords" / "skill_terms_extra.json"
 
 
 def _read_skill_file(path: Path, *, required: bool) -> frozenset[str]:

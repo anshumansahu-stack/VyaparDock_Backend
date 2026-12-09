@@ -255,3 +255,58 @@ def test_step6_fastapi_endpoints(pdf_bytes: bytes, jd_text: str) -> None:
 
 
 test_step6_fastapi_endpoints(file_bytes1, JD_TEXT)
+
+
+## Step 7: Targeted NLP-quality assertions on the keyword/skill pipeline
+def test_step7_keyword_quality(gaps: dict[str, list[str]], score: float, coverage: float) -> None:
+    matched_keywords = gaps["matched_keywords"]
+    missing_keywords = gaps["missing_keywords"]
+    matched_skills = gaps["matched_skills"]
+    missing_skills = gaps["missing_skills"]
+    all_keywords = matched_keywords + missing_keywords
+    all_skills = matched_skills + missing_skills
+
+    # 1. No standalone fragments of compound terms when the phrase exists.
+    for fragment in ("bi", "scikit", "learn"):
+        assert fragment not in all_keywords, f"fragment {fragment!r} leaked into keywords"
+
+    # 2. No cross-boundary / unnatural bigrams.
+    for bad in (
+        "dashboards power",
+        "insights stakeholders",
+        "analyse business",
+        "communication analytical",
+        "pandas numpy",
+        "numpy matplotlib",
+    ):
+        assert bad not in all_keywords, f"cross-boundary bigram {bad!r} was generated"
+
+    # 3. Strict skill vs keyword isolation: zero overlap.
+    assert set(all_keywords).isdisjoint(set(all_skills)), "skills leaked into keywords"
+    joined_skills = {s.replace(" ", "") for s in all_skills}
+    assert joined_skills.isdisjoint({k.replace(" ", "") for k in all_keywords}), (
+        "skill n-grams leaked into keywords"
+    )
+
+    # 4. Canonical compound phrases are kept whole (not split).
+    for phrase in ("version control", "data analyst", "data cleaning"):
+        assert phrase in all_keywords or phrase in all_skills, f"{phrase!r} missing entirely"
+
+    # 5. Lemmatization dedup: analyse/analysis family not double-counted.
+    from step4_keywordGap import lemmatize_token
+    unigram_roots = [lemmatize_token(k) for k in all_keywords if " " not in k]
+    assert unigram_roots.count("analysis") <= 1, "analyse/analysis double-counted"
+
+    # 6. Accurate summary counts & scaled coverage after deduplication.
+    total_jd_skills = len(matched_skills) + len(missing_skills)
+    assert total_jd_skills == len(set(all_skills)), "summary_counts mismatch after dedup"
+    assert 0.0 <= score <= 10.0 and 0.0 <= coverage <= 10.0
+    assert scale_score(coverage) == round(coverage * 10.0, 1)
+
+    print("\n===== STEP 7: KEYWORD/SKILL NLP QUALITY ASSERTIONS PASSED =====")
+    print(f"keywords: {len(all_keywords)} (matched={len(matched_keywords)}, missing={len(missing_keywords)})")
+    print(f"skills: {len(all_skills)} (matched={len(matched_skills)}, missing={len(missing_skills)})")
+    print(f"scores: cosine={score}, coverage={coverage} -> scaled coverage={scale_score(coverage)}")
+
+
+test_step7_keyword_quality(gap_report, score, coverage_score)

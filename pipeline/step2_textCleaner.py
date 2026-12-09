@@ -463,19 +463,64 @@ def tokenize(text: str) -> list[str]:
     return _drop_single_character_tokens(tokens)
 
 
+_BULLET_CHARS_RE = re.compile(r"[\u2022\u25aa\u25e6\u25cf\u00b7\u2023\u25b8\u2043\u2219]")
+_LINE_BULLET_RE = re.compile(r"(?m)(?:^|\n)[ \t]*[-*+][ \t]+")
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?:;])\s+")
+
+
+def split_clauses(text: str) -> list[str]:
+    """Split raw text into discrete clauses on hard structural boundaries.
+
+    Boundaries are newlines, bullet markers (``• - * +``), pipes (``|``),
+    semicolons, commas, and sentence-ending punctuation. Downstream n-gram
+    generation must never pair tokens across these boundaries, which prevents
+    unnatural bigrams such as ``"dashboards power"`` or ``"pandas numpy"``.
+
+    Args:
+        text: Raw text to split.
+
+    Returns:
+        Non-empty clause strings in document order.
+
+    Raises:
+        TypeError: If ``text`` is not a string.
+    """
+    if not isinstance(text, str):
+        raise TypeError("Expected input to be of type str")
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _BULLET_CHARS_RE.sub("\n", normalized)
+    normalized = _LINE_BULLET_RE.sub("\n", normalized)
+    # Pipes, semicolons and commas separate list items / clauses, never parts
+    # of a multi-word technical term, so they act as n-gram boundaries too.
+    normalized = normalized.replace("|", "\n").replace(";", "\n").replace(",", "\n")
+    normalized = _SENTENCE_END_RE.sub("\n", normalized)
+    clauses = [clause.strip() for clause in normalized.split("\n")]
+    return [clause for clause in clauses if clause]
+
+
 def clean_text(text: str) -> str:
-    """Return :func:`tokenize` output joined by single spaces.
+    """Return clause-aware cleaned text: tokens joined by spaces within a
+    clause and clauses separated by newlines.
+
+    Preserving ``\\n`` between clauses keeps every downstream consumer
+    (``str.split()``, regex ``\\b\\w+\\b`` tokenizers, TF-IDF) behaviorally
+    identical while letting n-gram extraction recover clause boundaries and
+    never form phrases across bullets, line breaks, or list separators.
 
     Args:
         text: Raw text to normalize.
 
     Returns:
-        The clean tokens joined into a string.
+        The clean tokens joined into a string with clause breaks as ``\\n``.
 
     Raises:
         TypeError: If ``text`` is not a string.
     """
-    return " ".join(tokenize(text))
+    if not isinstance(text, str):
+        raise TypeError("Expected input to be of type str")
+    cleaned_clauses = [" ".join(tokenize(clause)) for clause in split_clauses(text)]
+    return "\n".join(clause for clause in cleaned_clauses if clause)
 
 
 if __name__ == "__main__":
