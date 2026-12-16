@@ -1,0 +1,22 @@
+# Render Blueprint for the VyaparDock backend (FastAPI + uvicorn).
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: vyapardock-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      # Set the real key in the Render dashboard (never commit it here).
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: NVIDIA_BASE_URL
+        value: https://integrate.api.nvidia.com/v1
+      - key: NVIDIA_RESUME_MODEL
+        value: qwen/qwen4-35b-a3b
+      - key: NVIDIA_FALLBACK_MODEL
+        value: google/gemma-3-12b-it
+      # Comma-separated extra CORS origins (production frontend, previews, ...).
+      - key: ALLOWED_ORIGINS
+        value: https://vyapar-dock.vercel.app

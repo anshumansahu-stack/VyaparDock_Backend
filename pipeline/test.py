@@ -20,6 +20,13 @@ from step5_schemas import (
     DiagnosticSummary,
     ErrorResponse,
     HealthResponse,
+    ResumeDraftRequest,
+    ResumeDraftResponse,
+)
+from step6_resumeGenerator import (
+    TOP_LEVEL_KEYS,
+    VERIFY_TAG,
+    sanitize_resume_draft,
 )
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -150,6 +157,7 @@ def test_step5_schemas(
     assert set(serialized["scores"]) == {"cosine", "coverage"}, "Step 5 failed: scores invalid"
     assert set(serialized["summary_counts"]) == {"total_jd_skills", "matched_jd_skills"}, "Step 5 failed: summary_counts invalid"
     assert serialized["job_title"] == "Data Analyst", "Step 5 failed: job_title mismatch"
+    assert "extracted_resume_text" in serialized and serialized["extracted_resume_text"] == "", "Step 5 failed: extracted_resume_text default missing"
 
     health = HealthResponse(status="ok", skills_loaded=506)
     assert health.status == "ok" and health.skills_loaded == 506, "Step 5 failed: HealthResponse invalid"
@@ -206,6 +214,8 @@ def test_step6_fastapi_endpoints(pdf_bytes: bytes, jd_text: str) -> None:
     assert cosine_json["summary_counts"]["total_jd_skills"] == cosine_json["jd_skill_count"]
     assert cosine_json["summary_counts"]["matched_jd_skills"] == cosine_json["matched_skill_count"]
     assert isinstance(cosine_json["job_title"], str)
+    assert isinstance(cosine_json["extracted_resume_text"], str) and cosine_json["extracted_resume_text"].strip(), "Step 6 failed: extracted_resume_text missing from /analyse"
+    assert cosine_json["extracted_resume_text"] == resume_text, "Step 6 failed: extracted_resume_text does not match the raw PDF text"
 
     # 3. Verify POST /analyse (coverage mode swaps primary and secondary scores)
     cov_res = client.post(
@@ -310,3 +320,129 @@ def test_step7_keyword_quality(gaps: dict[str, list[str]], score: float, coverag
 
 
 test_step7_keyword_quality(gap_report, score, coverage_score)
+
+
+## Step 8: Deterministic sanitizer for the AI resume draft (step6_resumeGenerator)
+def test_step8_sanitize_resume_draft() -> None:
+    raw = {
+        "firstname": "Ada",
+        "lastname": None,
+        "currRole": "Data Analyst Intern",
+        "currOrg": "Open to Opportunities",
+        "phone": "+91 98765 43210",
+        "email": "ada@example.com",
+        "education": [
+            {
+                "organisation": "MIT",
+                "startDate": "2019-08",
+                "endDate": "Present",
+                "degree": "B.Tech",
+                "cgpa": "9.12/10",
+                "isCurrent": True,
+            }
+        ],
+        "experiences": [
+            {
+                "jobtitle": "Data Intern",
+                "employer": "Acme Corp",
+                "startDate": "Jun 2023",
+                "endDate": "2023-08-15",
+                "jobdescription": "- Built dashboards\n• Wrote SQL queries",
+                "isCurrent": False,
+            }
+        ],
+        "projects": [
+            {
+                "projecttitle": "Sales Dashboard",
+                "projectdescription": "Did things",
+                "skillstack": ["Python", "SQL", "Power BI", "Tableau", "Excel", "Docker"],
+            }
+        ],
+        "technicalskills": [
+            {"category": "Languages", "skillList": ["Python", "SQL"]},
+            {"category": "EmptyCat", "skillList": []},
+            {"category": "Suggested Skills [VERIFY]", "skillList": ["Power BI"]},
+        ],
+        "responsibilities": [
+            {
+                "position": "Club Lead",
+                "organisation": "MIT",
+                "startDate": "2024",
+                "endDate": "not-a-date",
+                "posdescription": "Led the team",
+                "isCurrent": False,
+            }
+        ],
+        "achievementsandcertifications": [{"achtitle": "Hackathon Winner", "achdesc": "Won 1st place"}],
+        "extra_key_should_be_dropped": True,
+    }
+
+    draft, warnings = sanitize_resume_draft(raw)
+
+    # 1. Exactly the 19 contract keys, exact casing/order, zero None anywhere.
+    assert list(draft.keys()) == list(TOP_LEVEL_KEYS), "Step 8 failed: top-level keys mismatch"
+    assert "extra_key_should_be_dropped" not in draft, "Step 8 failed: unknown key not dropped"
+
+    def assert_no_none(obj, path="draft") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert v is not None, f"Step 8 failed: null at {path}.{k}"
+                assert_no_none(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                assert v is not None, f"Step 8 failed: null at {path}[{i}]"
+                assert_no_none(v, f"{path}[{i}]")
+
+    assert_no_none(draft)
+    assert draft["lastname"] == "", "Step 8 failed: None should become ''"
+
+    # 2. Date normalization.
+    assert draft["education"][0]["startDate"] == "2019-08-01", "Step 8 failed: YYYY-MM not normalized to YYYY-MM-01"
+    assert draft["education"][0]["endDate"] == "Present", "Step 8 failed: Present not preserved for isCurrent"
+    assert draft["experiences"][0]["startDate"] == "2023-06-01", "Step 8 failed: 'Jun 2023' not normalized"
+    assert draft["experiences"][0]["endDate"] == "2023-08-15", "Step 8 failed: full date changed"
+    assert draft["responsibilities"][0]["startDate"] == "2024-01-01", "Step 8 failed: year-only not normalized"
+    assert draft["responsibilities"][0]["endDate"] == "", "Step 8 failed: invalid date not blanked"
+
+    # 3. Bullet formatting uses "\n– " separators.
+    assert draft["experiences"][0]["jobdescription"] == "– Built dashboards\n– Wrote SQL queries", "Step 8 failed: bullets not '\n– '-separated"
+
+    # 4. skillstack capped at 5 valid tags (with a warning).
+    stack = draft["projects"][0]["skillstack"]
+    assert stack == ["Python", "SQL", "Power BI", "Tableau", "Excel"], f"Step 8 failed: skillstack not capped to 5: {stack}"
+    assert any("capped to 5" in w for w in warnings), "Step 8 failed: no skillstack-cap warning"
+
+    # 5. Empty skillList categories dropped; non-empty ones kept.
+    cats = [t["category"] for t in draft["technicalskills"]]
+    assert cats == ["Languages", "Suggested Skills [VERIFY]"], f"Step 8 failed: categories {cats}"
+    assert all(t["skillList"] for t in draft["technicalskills"]), "Step 8 failed: empty skillList survived"
+    assert any("EmptyCat" in w for w in warnings), "Step 8 failed: no empty-skillList warning"
+
+    # 6. CGPA normalized to a 0.00-10.00 numeric string.
+    assert draft["education"][0]["cgpa"] == "9.12", "Step 8 failed: cgpa normalization"
+
+    # 7. [VERIFY] transparency warning emitted.
+    assert any(VERIFY_TAG in w for w in warnings), "Step 8 failed: no [VERIFY] warning"
+
+    # 8. Junk input -> valid empty skeleton + missing-required-field warnings.
+    empty_draft, empty_warnings = sanitize_resume_draft(None)
+    assert list(empty_draft.keys()) == list(TOP_LEVEL_KEYS), "Step 8 failed: empty skeleton keys mismatch"
+    for key in ("firstname", "lastname", "email", "phone", "currRole", "currOrg"):
+        assert empty_draft[key] == "", f"Step 8 failed: empty skeleton {key} not ''"
+    for key in ("education", "experiences", "projects", "technicalskills", "responsibilities", "achievementsandcertifications"):
+        assert empty_draft[key] == [], f"Step 8 failed: empty skeleton {key} not []"
+    assert_no_none(empty_draft)
+    for field in ("firstname", "email", "phone", "currRole", "currOrg"):
+        assert any(f"'{field}'" in w for w in empty_warnings), f"Step 8 failed: no missing-field warning for {field}"
+
+    # 9. Sanitized draft round-trips through the response schema; request defaults hold.
+    response = ResumeDraftResponse(draft=draft, warnings=warnings, iteration=1)
+    assert response.iteration == 1 and response.draft == draft
+    request = ResumeDraftRequest(resume_text="Ada ...", job_description=JD_TEXT)
+    assert request.current_draft is None and request.refinement_instruction is None
+
+    print("\n===== STEP 8: RESUME DRAFT SANITIZER ASSERTIONS PASSED =====")
+    print(f"warnings ({len(warnings)}): {warnings}")
+
+
+test_step8_sanitize_resume_draft()

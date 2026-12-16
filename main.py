@@ -7,6 +7,10 @@ analysis to the standalone pipeline modules. It is served under three paths:
 - ``/analyse`` (legacy name, kept for backward compatibility)
 - ``/karman_o_meter`` (what the frontend ``config.karmanMeterEndpoint`` calls in dev)
 - ``/api/karman_o_meter`` (what the frontend calls in production behind the ``/api`` proxy)
+
+It also serves ``POST /generate-resume-draft`` (plus the ``/api/``-prefixed alias),
+the source-grounded AI resume draft & iterative refinement endpoint powered by
+NVIDIA NIM — see ``pipeline/step6_resumeGenerator.py``.
 """
 
 from __future__ import annotations
@@ -25,7 +29,14 @@ from pipeline.step5_schemas import (
     DiagnosticSummary,
     ErrorResponse,
     HealthResponse,
+    ResumeDraftRequest,
+    ResumeDraftResponse,
     ScoringMethod,
+)
+from pipeline.step6_resumeGenerator import (
+    ResumeGeneratorConfigError,
+    ResumeGeneratorUpstreamError,
+    generate_resume_draft,
 )
 from pipeline.step3_scorer import APPROVED_SKILLS, compute_score, scale_score
 from pipeline.step2_textCleaner import clean_text
@@ -65,20 +76,28 @@ def _guess_job_title(cleaned_jd: str) -> str:
 app = FastAPI(  # creation of the application.
     title="Karmanometer API",
     description="Resume-to-Job-Description matching and keyword gap analysis API.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 _allowed_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
-]  # The sites that are allowed to call the API.
+    "https://vyapar-dock.vercel.app",
+]  # The sites that are allowed to call the API: local dev + the production frontend.
+
+# ALLOWED_ORIGINS (comma-separated) and FRONTEND_ORIGIN let the host add deployment
+# origins via environment variables without code changes (Render, Railway, Vercel...).
+for _extra_origin in (os.getenv("ALLOWED_ORIGINS") or "").split(","):
+    _extra_origin = _extra_origin.strip()
+    if _extra_origin and _extra_origin not in _allowed_origins:
+        _allowed_origins.append(_extra_origin)
 
 _frontend_origin = os.getenv("FRONTEND_ORIGIN")
 if _frontend_origin and _frontend_origin not in _allowed_origins:
     _allowed_origins.append(_frontend_origin)
 
-# Locally the variable isn’t set, so only the two localhost origins are allowed.
-# In production you set FRONTEND_ORIGIN=https://vyapar-dock.vercel.app in the host’s settings (Render, Railway and so on). The code then adds that URL to the allowed CORS origins, so you don’t edit and recommit the code for each environment.
+# Locally neither variable is set, so the localhost + production origins above are allowed.
+# On a host you can set ALLOWED_ORIGINS=https://vyapar-dock.vercel.app,https://other.app (or FRONTEND_ORIGIN) in the environment settings (Render, Railway and so on). The code then adds those URLs to the allowed CORS origins, so you don’t edit and recommit the code for each environment.
 
 app.add_middleware(
     CORSMiddleware,
@@ -248,7 +267,57 @@ async def analyse_resume(
         matched_skill_count=matched_skill_count,
         resume_char_count=len(resume_text),
         jd_char_count=len(job_description),
+        extracted_resume_text=resume_text,
     )
+
+
+@app.post(
+    "/generate-resume-draft",
+    response_model=ResumeDraftResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        502: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+    tags=["Resume Draft"],
+)
+@app.post(
+    "/api/generate-resume-draft",
+    response_model=ResumeDraftResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        502: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    },
+    tags=["Resume Draft"],
+)
+async def generate_resume_draft_endpoint(
+    request: ResumeDraftRequest,
+) -> ResumeDraftResponse:
+    """Generate (or iteratively refine) a source-grounded resume draft via NVIDIA NIM.
+
+    Returns ``503`` when ``NVIDIA_API_KEY`` is missing / the SDK is unavailable and
+    ``502`` when the upstream model output cannot be parsed as JSON.
+    """
+    if not request.resume_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "resume_text must not be empty — pass extracted_resume_text "
+                "from POST /analyse so no second PDF upload is needed."
+            ),
+        )
+    if not request.job_description.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="job_description must not be empty.",
+        )
+    try:
+        return generate_resume_draft(request)
+    except ResumeGeneratorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ResumeGeneratorUpstreamError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 if __name__ == "__main__":
