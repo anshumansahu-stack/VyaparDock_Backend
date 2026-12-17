@@ -205,19 +205,55 @@ class ErrorResponse(BaseModel):
     )
 
 
+class SuggestedSkillGroup(BaseModel):
+    """A semantically categorized pool of unverified suggested skills.
+
+    Suggested skills returned by ``POST /generate-resume-draft`` are staged
+    here — completely separate from ``draft.technicalskills`` — so they never
+    appear on the rendered CV until the user explicitly accepts them in the
+    Garud review popover.
+    """
+
+    category: str = Field(
+        ...,
+        description=(
+            "Semantic technical category name such as 'Languages', "
+            "'Frameworks & Libraries', 'Databases', 'Cloud & DevOps' or "
+            "'Data & BI Tools'."
+        ),
+    )
+    skills: List[str] = Field(
+        default_factory=list,
+        description="Unverified skill strings staged for user review (never on the CV yet).",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"category": "Databases", "skills": ["MySQL", "PostgreSQL"]}
+        }
+    )
+
+
 class ResumeDraftRequest(BaseModel):
     """JSON request body for ``POST /generate-resume-draft``.
 
     The frontend sends the raw resume text previously returned by
     ``/analyse`` (``extracted_resume_text``) so no second PDF upload is
-    needed. During iterative refinement turns the frontend additionally sends
-    ``current_draft`` (the form state, including manual edits) and a natural
-    language ``refinement_instruction``.
+    needed — but only on the initial draft (Iteration 1). During iterative
+    refinement turns the frontend sends ``current_draft`` (the latest live
+    form JSON, including manual edits and accepted skills) plus a natural
+    language ``refinement_instruction``; ``resume_text`` is then optional and
+    serves strictly as read-only background fact verification.
     """
 
-    resume_text: str = Field(
-        ...,
-        description="Raw text extracted from the user's resume PDF.",
+    resume_text: Optional[str] = Field(
+        default="",
+        description=(
+            "Raw text extracted from the user's resume PDF. Required on the "
+            "initial draft (when ``current_draft`` is None); optional on "
+            "refinement turns, where it is used only as read-only background "
+            "fact verification and never overwrites ``current_draft``."
+        ),
     )
     job_description: str = Field(
         ...,
@@ -298,6 +334,15 @@ class ResumeDraftResponse(BaseModel):
             "refined a provided ``current_draft``."
         ),
     )
+    suggested_skill_groups: List[SuggestedSkillGroup] = Field(
+        default_factory=list,
+        description=(
+            "Semantically categorized pools of unverified missing-skill "
+            "suggestions staged for interactive review in the Garud popover — "
+            "kept entirely separate from ``draft.technicalskills`` so the CV "
+            "preview stays 100% clean and verified."
+        ),
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -305,6 +350,10 @@ class ResumeDraftResponse(BaseModel):
                 "draft": {"firstname": "Ada", "lastname": "Lovelace"},
                 "warnings": ["Required field 'phone' is empty ..."],
                 "iteration": 1,
+                "suggested_skill_groups": [
+                    {"category": "Databases", "skills": ["MySQL", "PostgreSQL"]},
+                    {"category": "Data & BI Tools", "skills": ["Tableau"]},
+                ],
             }
         }
     )

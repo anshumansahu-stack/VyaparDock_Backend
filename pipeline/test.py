@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 import sys
+from unittest.mock import MagicMock, patch
 
 # Ensure VyaparDock_Backend/ (parent of pipeline/) is on sys.path so `import main` works
 PIPELINE_DIR = Path(__file__).resolve().parent
@@ -22,7 +24,9 @@ from step5_schemas import (
     HealthResponse,
     ResumeDraftRequest,
     ResumeDraftResponse,
+    SuggestedSkillGroup,
 )
+import step6_resumeGenerator as step6
 from step6_resumeGenerator import (
     TOP_LEVEL_KEYS,
     VERIFY_TAG,
@@ -347,7 +351,7 @@ def test_step8_sanitize_resume_draft() -> None:
                 "employer": "Acme Corp",
                 "startDate": "Jun 2023",
                 "endDate": "2023-08-15",
-                "jobdescription": "- Built dashboards\n• Wrote SQL queries",
+                "jobdescription": "- Built dashboards [VERIFY]\n• Wrote SQL queries",
                 "isCurrent": False,
             }
         ],
@@ -377,7 +381,7 @@ def test_step8_sanitize_resume_draft() -> None:
         "extra_key_should_be_dropped": True,
     }
 
-    draft, warnings = sanitize_resume_draft(raw)
+    draft, warnings, suggested_groups = sanitize_resume_draft(raw)
 
     # 1. Exactly the 19 contract keys, exact casing/order, zero None anywhere.
     assert list(draft.keys()) == list(TOP_LEVEL_KEYS), "Step 8 failed: top-level keys mismatch"
@@ -405,18 +409,23 @@ def test_step8_sanitize_resume_draft() -> None:
     assert draft["responsibilities"][0]["endDate"] == "", "Step 8 failed: invalid date not blanked"
 
     # 3. Bullet formatting uses "\n– " separators.
-    assert draft["experiences"][0]["jobdescription"] == "– Built dashboards\n– Wrote SQL queries", "Step 8 failed: bullets not '\n– '-separated"
+    assert draft["experiences"][0]["jobdescription"] == "– Built dashboards [VERIFY]\n– Wrote SQL queries", "Step 8 failed: bullets not '\n– '-separated"
 
     # 4. skillstack capped at 5 valid tags (with a warning).
     stack = draft["projects"][0]["skillstack"]
     assert stack == ["Python", "SQL", "Power BI", "Tableau", "Excel"], f"Step 8 failed: skillstack not capped to 5: {stack}"
     assert any("capped to 5" in w for w in warnings), "Step 8 failed: no skillstack-cap warning"
 
-    # 5. Empty skillList categories dropped; non-empty ones kept.
+    # 5. Empty skillList categories dropped; legacy "Suggested Skills [VERIFY]"
+    #    categories stripped out of the CV and routed into suggested groups.
     cats = [t["category"] for t in draft["technicalskills"]]
-    assert cats == ["Languages", "Suggested Skills [VERIFY]"], f"Step 8 failed: categories {cats}"
+    assert cats == ["Languages"], f"Step 8 failed: legacy [VERIFY] category survived on the CV: {cats}"
     assert all(t["skillList"] for t in draft["technicalskills"]), "Step 8 failed: empty skillList survived"
     assert any("EmptyCat" in w for w in warnings), "Step 8 failed: no empty-skillList warning"
+    assert suggested_groups == [{"category": "Data & BI Tools", "skills": ["Power BI"]}], (
+        f"Step 8 failed: suggested_skill_groups not semantically staged: {suggested_groups}"
+    )
+    assert all(SuggestedSkillGroup(**g) for g in suggested_groups), "Step 8 failed: group schema invalid"
 
     # 6. CGPA normalized to a 0.00-10.00 numeric string.
     assert draft["education"][0]["cgpa"] == "9.12", "Step 8 failed: cgpa normalization"
@@ -425,7 +434,8 @@ def test_step8_sanitize_resume_draft() -> None:
     assert any(VERIFY_TAG in w for w in warnings), "Step 8 failed: no [VERIFY] warning"
 
     # 8. Junk input -> valid empty skeleton + missing-required-field warnings.
-    empty_draft, empty_warnings = sanitize_resume_draft(None)
+    empty_draft, empty_warnings, empty_groups = sanitize_resume_draft(None)
+    assert empty_groups == [], "Step 8 failed: empty skeleton produced suggested groups"
     assert list(empty_draft.keys()) == list(TOP_LEVEL_KEYS), "Step 8 failed: empty skeleton keys mismatch"
     for key in ("firstname", "lastname", "email", "phone", "currRole", "currOrg"):
         assert empty_draft[key] == "", f"Step 8 failed: empty skeleton {key} not ''"
@@ -436,13 +446,130 @@ def test_step8_sanitize_resume_draft() -> None:
         assert any(f"'{field}'" in w for w in empty_warnings), f"Step 8 failed: no missing-field warning for {field}"
 
     # 9. Sanitized draft round-trips through the response schema; request defaults hold.
-    response = ResumeDraftResponse(draft=draft, warnings=warnings, iteration=1)
+    response = ResumeDraftResponse(
+        draft=draft, warnings=warnings, iteration=1, suggested_skill_groups=suggested_groups
+    )
     assert response.iteration == 1 and response.draft == draft
+    assert [g.model_dump() for g in response.suggested_skill_groups] == suggested_groups
     request = ResumeDraftRequest(resume_text="Ada ...", job_description=JD_TEXT)
     assert request.current_draft is None and request.refinement_instruction is None
+    # resume_text is OPTIONAL on refinement turns (current_draft is authoritative).
+    refinement_request = ResumeDraftRequest(
+        job_description=JD_TEXT,
+        current_draft={"technicalskills": []},
+        refinement_instruction="Polish bullets",
+    )
+    assert refinement_request.resume_text == "" and refinement_request.current_draft is not None
 
     print("\n===== STEP 8: RESUME DRAFT SANITIZER ASSERTIONS PASSED =====")
     print(f"warnings ({len(warnings)}): {warnings}")
+    print(f"suggested_skill_groups: {suggested_groups}")
 
 
 test_step8_sanitize_resume_draft()
+
+
+## Step 9: Progressive state continuity & semantic skill staging (mocked NIM)
+def _fake_completion(content: str) -> MagicMock:
+    """Minimal stand-in for an OpenAI chat completion response."""
+    message = MagicMock()
+    message.content = content
+    choice = MagicMock()
+    choice.message = message
+    completion = MagicMock()
+    completion.choices = [choice]
+    return completion
+
+
+def test_step9_progressive_staging() -> None:
+    client = MagicMock()
+
+    # --- Iteration 1: missing skills must NEVER reach draft.technicalskills ---
+    # The model leaks "Power BI" into a real category despite the prompt rules;
+    # the deterministic post-processor must strip and stage it instead.
+    client.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "firstname": "Ada",
+                "lastname": "Lovelace",
+                "currRole": "Data Analyst Intern",
+                "currOrg": "MIT",
+                "phone": "+91 98765 43210",
+                "email": "ada@example.com",
+                "technicalskills": [
+                    {"category": "Languages", "skillList": ["Python", "SQL"]},
+                    {"category": "Data & BI Tools", "skillList": ["Power BI"]},
+                ],
+            }
+        )
+    )
+    initial_request = ResumeDraftRequest(
+        resume_text="Ada Lovelace\nada@example.com\n+91 98765 43210\nB.Tech MIT — Python, SQL",
+        job_description=JD_TEXT,
+        job_title="Data Analyst Intern",
+        matched_skills=["python", "sql"],
+        missing_skills=["power bi", "tableau", "mysql"],
+    )
+    with patch.object(step6, "_create_nim_client", return_value=client):
+        response = step6.generate_resume_draft(initial_request)
+
+    assert response.iteration == 1, "Step 9 failed: initial iteration != 1"
+    cv_skills = {s for cat in response.draft["technicalskills"] for s in cat["skillList"]}
+    assert "Python" in cv_skills and "SQL" in cv_skills, "Step 9 failed: matched skills lost"
+    assert "power bi" not in {s.lower() for s in cv_skills}, (
+        "Step 9 failed: leaked missing skill reached the CV technicalskills"
+    )
+    assert not any(VERIFY_TAG in cat["category"] for cat in response.draft["technicalskills"]), (
+        "Step 9 failed: [VERIFY] category pollution on the CV"
+    )
+    grouped = {g.category: g.skills for g in response.suggested_skill_groups}
+    assert "power bi" in grouped.get("Data & BI Tools", []), f"Step 9 failed: staging {grouped}"
+    assert "tableau" in grouped.get("Data & BI Tools", []), f"Step 9 failed: staging {grouped}"
+    assert "mysql" in grouped.get("Databases", []), f"Step 9 failed: staging {grouped}"
+
+    # --- Iteration 2+: current_draft is the sole authoritative state ---
+    # Simulate the user accepting "Power BI" into Languages + a manual edit,
+    # then have the model return a DEGRADED draft that drops SQL & Power BI.
+    accepted_draft = json.loads(json.dumps(response.draft))
+    accepted_draft["technicalskills"][0]["skillList"].append("Power BI")
+    accepted_draft["firstname"] = "Adaa"  # manual user edit marker
+    client.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "firstname": "Ada",  # model tried to revert the manual edit
+                "lastname": "Lovelace",
+                "technicalskills": [{"category": "Languages", "skillList": ["Python"]}],
+            }
+        )
+    )
+    refine_request = ResumeDraftRequest(
+        job_description=JD_TEXT,  # resume_text intentionally omitted (optional!)
+        current_draft=accepted_draft,
+        refinement_instruction="Make bullets sharper",
+    )
+    assert refine_request.resume_text in (None, ""), "Step 9 failed: resume_text default changed"
+    with patch.object(step6, "_create_nim_client", return_value=client):
+        response2 = step6.generate_resume_draft(refine_request)
+
+    assert response2.iteration == 2, "Step 9 failed: refinement iteration != 2"
+    refined_skills = {
+        s for cat in response2.draft["technicalskills"] for s in cat["skillList"]
+    }
+    assert "Power BI" in refined_skills, "Step 9 failed: user-accepted skill was reverted"
+    assert "SQL" in refined_skills, "Step 9 failed: prior CV skill was silently dropped"
+    assert "Python" in refined_skills, "Step 9 failed: existing skill lost"
+    # The refinement system prompt must declare current_draft authoritative.
+    refine_kwargs = client.chat.completions.create.call_args.kwargs
+    assert "SOLE AUTHORITATIVE STATE" in refine_kwargs["messages"][0]["content"], (
+        "Step 9 failed: refinement system prompt lacks progressive-continuity rules"
+    )
+    assert "not provided for this turn" in refine_kwargs["messages"][1]["content"], (
+        "Step 9 failed: empty resume_text not handled in refinement prompt"
+    )
+
+    print("\n===== STEP 9: PROGRESSIVE STAGING & MONOTONIC CONTINUITY PASSED =====")
+    print(f"iteration 1 suggested_skill_groups: {[g.model_dump() for g in response.suggested_skill_groups]}")
+    print(f"iteration 2 preserved CV skills: {sorted(refined_skills)}")
+
+
+test_step9_progressive_staging()

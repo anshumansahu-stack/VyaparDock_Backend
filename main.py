@@ -318,15 +318,22 @@ async def generate_resume_draft_endpoint(
 ) -> ResumeDraftResponse:
     """Generate (or iteratively refine) a source-grounded resume draft via NVIDIA NIM.
 
+    ``resume_text`` is required only on the initial draft (Iteration 1, when
+    ``current_draft`` is None); on refinement turns the provided
+    ``current_draft`` — the latest live form JSON — is the sole authoritative
+    state and ``resume_text`` serves strictly as read-only background.
+
     Returns ``503`` when ``NVIDIA_API_KEY`` is missing / the SDK is unavailable and
     ``502`` when the upstream model output cannot be parsed as JSON.
     """
-    if not request.resume_text.strip():
+    if request.current_draft is None and not (request.resume_text or "").strip():
         raise HTTPException(
             status_code=400,
             detail=(
-                "resume_text must not be empty — pass extracted_resume_text "
-                "from POST /analyse so no second PDF upload is needed."
+                "resume_text must not be empty on the initial draft — pass "
+                "extracted_resume_text from POST /analyse so no second PDF "
+                "upload is needed. On refinement turns, send current_draft "
+                "(the latest live form JSON) instead."
             ),
         )
     if not request.job_description.strip():

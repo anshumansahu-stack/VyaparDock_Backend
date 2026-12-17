@@ -17,13 +17,20 @@ Two modes are supported:
 
 - **Initial generation** (``current_draft is None``): every personal fact is
   extracted strictly from ``resume_text`` — the model is forbidden from
-  inventing employers, degrees, GPAs, or dates. Relevant missing skills are
-  placed in a ``"Suggested Skills [VERIFY]"`` category and inferred bullet
-  claims are tagged ``[VERIFY]`` so the user can review them honestly.
+  inventing employers, degrees, GPAs, or dates. Unverified missing skills are
+  NEVER written into ``draft.technicalskills``; they are deterministically
+  grouped into semantic ``suggested_skill_groups`` (Languages, Databases,
+  Frameworks & Libraries, Cloud & DevOps, Data & BI Tools, …) that the
+  frontend stages in the Garud review popover, and inferred bullet claims are
+  tagged ``[VERIFY]`` so the user can review them honestly.
 - **Iterative refinement** (``current_draft`` + ``refinement_instruction``):
-  the current draft is treated as the source of truth (preserving manual form
-  edits) and the instruction is applied surgically while staying grounded in
-  ``resume_text`` and the job description.
+  the current draft (``methods.getValues()`` from the live form) is the SOLE
+  AUTHORITATIVE STATE — it already contains every user edit, accepted skill
+  and prior refinement. The instruction is applied surgically and the draft
+  evolves monotonically: any skill present in ``current_draft`` is
+  re-injected if the model drops it, and ``resume_text`` (optional on
+  refinement turns) is used strictly as read-only background fact
+  verification — never as a source that overwrites current-draft progress.
 
 Dependencies: ``openai`` and ``python-dotenv`` (see ``requirements.txt``).
 
@@ -57,9 +64,17 @@ except ImportError:  # pragma: no cover - reported by _create_nim_client
     OpenAI = None  # type: ignore[assignment]
 
 if __package__:
-    from .step5_schemas import ResumeDraftRequest, ResumeDraftResponse
+    from .step5_schemas import (
+    ResumeDraftRequest,
+    ResumeDraftResponse,
+    SuggestedSkillGroup,
+    )
 else:
-    from step5_schemas import ResumeDraftRequest, ResumeDraftResponse
+    from step5_schemas import (
+    ResumeDraftRequest,
+    ResumeDraftResponse,
+    SuggestedSkillGroup,
+    )
 
 
 DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -69,7 +84,62 @@ RESUME_TEMPERATURE = 0.2
 RESUME_MAX_TOKENS = 3500
 
 VERIFY_TAG = "[VERIFY]"
+# Legacy quarantine category: the sanitizer strips it out of technicalskills
+# and routes its skills into suggested_skill_groups so the CV stays clean.
 SUGGESTED_SKILLS_CATEGORY = "Suggested Skills [VERIFY]"
+
+# Fallback semantic category for skills that match no taxonomy rule below.
+_DEFAULT_SKILL_CATEGORY = "Tools & Platforms"
+
+# Ordered semantic taxonomy used to stage unverified missing-skill suggestions
+# into meaningful technical categories (first matching rule wins). Checked in
+# this order so e.g. "MySQL"/"SQL Server" land in Databases before the bare
+# "sql" Languages rule can claim them. Keywords match on word boundaries only.
+_SKILL_CATEGORY_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    (
+        "Databases",
+        (
+            "mysql", "postgresql", "postgres", "mariadb", "sql server", "sqlite",
+            "mongodb", "oracle", "redis", "cassandra", "dynamodb", "neo4j",
+            "elasticsearch", "snowflake", "couchdb", "firebase realtime db",
+        ),
+    ),
+    (
+        "Languages",
+        (
+            "python", "java", "javascript", "typescript", "sql", "c++", "c#",
+            "c", "r", "go", "golang", "ruby", "php", "swift", "kotlin", "scala",
+            "rust", "matlab", "bash", "shell", "powershell", "vba",
+        ),
+    ),
+    (
+        "Frameworks & Libraries",
+        (
+            "react", "angular", "vue", "next", "nuxt", "svelte", "node",
+            "express", "django", "flask", "fastapi", "spring", "laravel",
+            "rails", ".net", "asp.net", "pandas", "numpy", "matplotlib",
+            "scikit-learn", "scikitlearn", "sklearn", "tensorflow", "pytorch",
+            "keras", "seaborn", "bootstrap", "tailwind", "openpyxl", "xlsxwriter",
+        ),
+    ),
+    (
+        "Cloud & DevOps",
+        (
+            "aws", "azure", "gcp", "google cloud", "docker", "kubernetes", "k8s",
+            "terraform", "ansible", "jenkins", "git", "github", "gitlab",
+            "linux", "unix", "ci/cd", "devops", "openshift", "heroku", "netlify",
+            "vercel", "firebase", "lambda", "ec2", "s3",
+        ),
+    ),
+    (
+        "Data & BI Tools",
+        (
+            "power bi", "powerbi", "tableau", "excel", "looker", "looker studio",
+            "spss", "sas", "powerquery", "power query", "qlik", "qliksense",
+            "plotly", "dax", "stata", "word", "ms office",
+        ),
+    ),
+)
 
 TOP_LEVEL_KEYS: Tuple[str, ...] = (
     "firstname",
@@ -274,6 +344,108 @@ def _sanitize_skillstack(value: Any, warnings: List[str]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Semantic suggested-skill staging helpers (zero premature CV injection)
+# ---------------------------------------------------------------------------
+
+
+def _make_group_index() -> Tuple[Dict[str, int], List[Dict[str, Any]]]:
+    """Fresh staging index: ``(lowercased-category -> group position, groups)``."""
+    return {}, []
+
+
+def _add_skill_to_group_index(
+    index: Tuple[Dict[str, int], List[Dict[str, Any]]], category: str, skill: str
+) -> None:
+    """Stage one skill under a semantic category (case-insensitive dedupe)."""
+    mapping, groups = index
+    clean_category = (category or "").strip() or _DEFAULT_SKILL_CATEGORY
+    key = clean_category.lower()
+    if key not in mapping:
+        mapping[key] = len(groups)
+        groups.append({"category": clean_category, "skills": []})
+    bucket = groups[mapping[key]]
+    if skill not in bucket["skills"]:
+        bucket["skills"].append(skill)
+
+
+def _semantic_category_for_skill(skill: str) -> str:
+    """Map a skill string onto its semantic technical category.
+
+    Keywords match on word boundaries only, so e.g. ``"git"`` never claims
+    ``"digital marketing"`` while ``"MySQL"`` correctly lands in Databases
+    (its own rule) instead of the bare ``"sql"`` Languages rule.
+    """
+    text = (skill or "").strip().lower()
+    if not text:
+        return _DEFAULT_SKILL_CATEGORY
+    for category, keywords in _SKILL_CATEGORY_RULES:
+        for keyword in keywords:
+            pattern = r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])"
+            if re.search(pattern, text):
+                return category
+    return _DEFAULT_SKILL_CATEGORY
+
+
+def _extract_legacy_suggested_skills(
+    technical_skills: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Split legacy ``"Suggested Skills [VERIFY]"`` categories out of the CV.
+
+    Returns ``(kept_categories, staged_skills)`` — any category whose name
+    carries the legacy quarantine label (or any ``[VERIFY]`` marker) never
+    reaches the rendered CV.
+    """
+    kept: List[Dict[str, Any]] = []
+    staged: List[str] = []
+    for item in technical_skills:
+        category = _as_str(item.get("category"))
+        is_legacy = VERIFY_TAG.lower() in category.lower() or (
+            category.strip().lower() == SUGGESTED_SKILLS_CATEGORY.lower()
+        )
+        if is_legacy:
+            staged.extend(_as_str(s) for s in item.get("skillList", []) if _as_str(s))
+        else:
+            kept.append(item)
+    return kept, staged
+
+
+def _build_suggested_groups(
+    raw_groups: Any, legacy_skills: List[str], cv_skill_keys: set
+) -> List[Dict[str, Any]]:
+    """Normalize + dedupe staged suggested-skill groups for the response contract.
+
+    Merges (in order) any ``suggested_skill_groups`` list the model emitted
+    with skills pulled out of legacy ``"Suggested Skills [VERIFY]"``
+    categories (semantically categorized), drops any skill already present —
+    case insensitively — in the verified ``draft.technicalskills`` stack, and
+    collapses duplicate category names.
+    """
+    index = _make_group_index()
+
+    def _stage(category: str, skill: Any) -> None:
+        clean = _clean_skill_text(skill)
+        if clean and clean.lower() not in cv_skill_keys:
+            _add_skill_to_group_index(index, category, clean)
+
+    if isinstance(raw_groups, list):
+        for item in raw_groups:
+            if not isinstance(item, dict):
+                continue
+            category = _as_str(item.get("category")) or _DEFAULT_SKILL_CATEGORY
+            raw_skills = item.get("skills")
+            raw_skills = (
+                raw_skills if isinstance(raw_skills, list) else ([raw_skills] if raw_skills else [])
+            )
+            for skill in raw_skills:
+                _stage(category, skill)
+
+    for skill in legacy_skills or []:
+        _stage(_semantic_category_for_skill(_clean_skill_text(skill)), skill)
+
+    return index[1]
+
+
+# ---------------------------------------------------------------------------
 # Deterministic post-sanitizer: guarantee the frontend Create_Resume schema
 # ---------------------------------------------------------------------------
 
@@ -420,10 +592,17 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
       clamped to 1000 chars, ``projectdescription`` to 500, ``achdesc`` to 300;
     - every project ``skillstack`` is capped at 5 valid tags of <= 25 chars each;
     - ``technicalskills`` entries with an empty ``skillList`` are dropped so the
-      frontend ``PagePreview`` never crashes on ``.length``.
+      frontend ``PagePreview`` never crashes on ``.length``;
+    - legacy ``"Suggested Skills [VERIFY]"`` categories are stripped out of
+      ``technicalskills`` entirely and their skills are routed into the
+      normalized ``suggested_skill_groups`` staging pool (excluding any skill
+      already present case-insensitively in the CV) so the previewed CV stays
+      100% clean and verified.
 
-    Returns the sanitized draft plus human-readable transparency ``warnings``
-    (``[VERIFY]`` items, invalid contact fields, missing required personal fields).
+    Returns ``(draft, warnings, suggested_skill_groups)`` — the sanitized
+    draft, human-readable transparency ``warnings`` (``[VERIFY]`` bullet
+    claims, invalid contact fields, missing required personal fields) and the
+    semantically categorized suggested-skill groups for interactive review.
     """
     warnings: List[str] = []
     source = raw if isinstance(raw, dict) else {}
@@ -442,6 +621,21 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     draft["responsibilities"] = _sanitize_responsibilities(source.get("responsibilities"))
     draft["achievementsandcertifications"] = _sanitize_achievements(
         source.get("achievementsandcertifications")
+    )
+
+    # Progressive staging: legacy "Suggested Skills [VERIFY]" categories never
+    # reach the CV — their skills are routed into suggested_skill_groups and
+    # normalized/deduplicated against the verified technicalskills stack.
+    draft["technicalskills"], legacy_staged = _extract_legacy_suggested_skills(
+        draft["technicalskills"]
+    )
+    cv_skill_keys = {
+        skill.strip().lower()
+        for category in draft["technicalskills"]
+        for skill in category["skillList"]
+    }
+    suggested_groups = _build_suggested_groups(
+        source.get("suggested_skill_groups"), legacy_staged, cv_skill_keys
     )
 
     # Re-order/trim to exactly the 19 contract keys (defensive; unknown extras are dropped).
@@ -464,11 +658,11 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     verify_hits = json.dumps(draft, ensure_ascii=False).count(VERIFY_TAG)
     if verify_hits:
         warnings.append(
-            f"{verify_hits} item(s) are tagged {VERIFY_TAG} (suggested skills or inferred claims "
+            f"{verify_hits} item(s) are tagged {VERIFY_TAG} (inferred claims "
             "not present in the original resume) — review and confirm them before submitting."
         )
 
-    return draft, warnings
+    return draft, warnings, suggested_groups
 
 
 # ---------------------------------------------------------------------------
@@ -526,12 +720,37 @@ Hard output rules:
 - Every technicalskills.skillList must be non-empty; group skills under clean category
   names such as "Languages", "Frameworks & Libraries", "Tools & Platforms", "Databases",
   "Cloud & DevOps".
+- NEVER create a technicalskills category whose name contains "[VERIFY]" or the words
+  "Suggested Skills", and never add skills to technicalskills that are not evidenced in
+  the resume text — unverified suggestions are staged for review separately.
 - Every project skillstack entry must match ^[\\p{L}0-9\\s+#./-]+$ and be at most 25
   characters; keep at most 5 entries.
 """
 
 
-def _build_system_prompt() -> str:
+def _build_system_prompt(mode: str) -> str:
+    """Mode-aware system prompt: ``"initial"`` (Iteration 1) or ``"refine"`` (2+)."""
+    if mode == "refine":
+        return (
+            "You are VyaparDock's resume drafting engine in ITERATIVE REFINEMENT mode. You "
+            "evolve an existing resume JSON for the Create_Resume form.\n"
+            + RESUME_DRAFT_JSON_SCHEMA
+            + "\nProgressive state continuity rules (STRICT):\n"
+            "- The CURRENT DRAFT is the SOLE AUTHORITATIVE STATE. It already contains every "
+            "user edit, accepted skill and prior refinement — treat it as canonical.\n"
+            "- Evolve the current draft MONOTONICALLY: apply the refinement instruction "
+            "surgically and keep every field, bullet, skill and entry intact unless the "
+            "instruction explicitly targets it.\n"
+            "- NEVER revert, overwrite or undo content back to the original resume text, and "
+            "never remove user-accepted skills from technicalskills.\n"
+            "- If an ORIGINAL RESUME TEXT is provided, use it strictly as read-only background "
+            "for fact verification — never as a source that replaces current-draft progress.\n"
+            "- Do not add skills to technicalskills that are not already present in the "
+            "current draft unless the refinement instruction explicitly asks for them.\n"
+            f"- Tag a bullet with {VERIFY_TAG} only when it implies a genuinely inferred claim "
+            "supported by neither the current draft nor the resume text.\n"
+            "- Respond with ONLY the JSON object. No markdown fences, no commentary."
+        )
     return (
         "You are VyaparDock's resume drafting engine. You turn raw resume text into a "
         "strictly source-grounded, job-tailored resume JSON for the Create_Resume form.\n"
@@ -543,9 +762,10 @@ def _build_system_prompt() -> str:
         "- You MAY rewrite bullet points with strong action verbs and align the wording "
         "with the JOB DESCRIPTION, but you MUST NOT add facts, metrics, tools or outcomes "
         "that are not supported by the resume text.\n"
-        "- Skills from the MISSING SKILLS list that the candidate does not have must be "
-        f'placed in a technicalskills category named exactly "{SUGGESTED_SKILLS_CATEGORY}"; '
-        f"any bullet that implies such a skill must end with the tag {VERIFY_TAG}.\n"
+        "- The MISSING SKILLS list is NOT part of the resume: NEVER add those skills to "
+        'technicalskills and NEVER create any category containing "[VERIFY]" or the words '
+        "'Suggested Skills — they are surfaced to the user separately as review suggestions.\n"
+        f"- Any bullet that implies a fact beyond the resume text must end with the tag {VERIFY_TAG}.\n"
         "- Respond with ONLY the JSON object. No markdown fences, no commentary."
     )
 
@@ -553,7 +773,7 @@ def _build_system_prompt() -> str:
 def _build_initial_user_prompt(request: ResumeDraftRequest) -> str:
     matched = ", ".join(request.matched_skills) or "(none)"
     missing = ", ".join(request.missing_skills) or "(none)"
-    resume_text = request.resume_text[:_MAX_RESUME_TEXT_CHARS]
+    resume_text = (request.resume_text or "")[:_MAX_RESUME_TEXT_CHARS]
     jd = request.job_description[:_MAX_JD_CHARS]
     return (
         f"TARGET JOB TITLE: {request.job_title or '(not provided)'}\n\n"
@@ -567,8 +787,9 @@ def _build_initial_user_prompt(request: ResumeDraftRequest) -> str:
         "- currRole: the target job title when provided, otherwise the candidate's latest role.\n"
         '- currOrg: the candidate\'s current organisation/university, or "Open to Opportunities" '
         "when not currently employed.\n"
-        "- Organise the MATCHED SKILLS into clean technicalskills categories; put the relevant "
-        f'MISSING SKILLS only into the "{SUGGESTED_SKILLS_CATEGORY}" category.\n'
+        "- Organise the MATCHED SKILLS (plus any other skills genuinely evidenced in the resume "
+        "text) into clean technicalskills categories. Do NOT put any of the MISSING SKILLS into "
+        "technicalskills — they are staged for user review separately.\n"
         "- Rewrite experience / project / responsibility bullets with strong action verbs aligned "
         'with the JD while staying truthful to the resume text; separate bullets with newline + "– ".\n'
     )
@@ -579,18 +800,31 @@ def _build_refinement_user_prompt(request: ResumeDraftRequest) -> str:
     instruction = (request.refinement_instruction or "").strip() or (
         "Polish the draft: keep it schema-valid and grounded, and improve the bullet phrasing."
     )
-    resume_text = request.resume_text[:_MAX_RESUME_TEXT_CHARS]
+    resume_text = (request.resume_text or "")[:_MAX_RESUME_TEXT_CHARS]
     jd = request.job_description[:_MAX_JD_CHARS]
+    if resume_text.strip():
+        background = (
+            "ORIGINAL RESUME TEXT (read-only background for fact verification ONLY — the "
+            "current draft above remains the sole authoritative state):\n"
+            f"{resume_text}"
+        )
+    else:
+        background = (
+            "ORIGINAL RESUME TEXT: not provided for this turn — the current draft above is "
+            "your only source of facts."
+        )
     return (
         f"REFINEMENT INSTRUCTION: {instruction}\n\n"
-        "CURRENT DRAFT (source of truth — preserve the user's manual edits; already schema-valid):\n"
+        "CURRENT DRAFT (SOLE AUTHORITATIVE STATE — contains all user edits, accepted skills "
+        "and prior refinements; evolve it monotonically and preserve everything unless the "
+        "instruction targets it):\n"
         f"{current}\n\n"
         f"JOB DESCRIPTION:\n{jd}\n\n"
-        "ORIGINAL RESUME TEXT (all facts must stay grounded here):\n"
-        f"{resume_text}\n\n"
+        f"{background}\n\n"
         "TASK: Return the FULL updated draft JSON (all 19 keys) with the instruction applied "
-        "surgically. Do not remove or change fields unless the instruction requires it, and never "
-        f"introduce facts that are not in the resume text (tag inferred claims with {VERIFY_TAG})."
+        "surgically to the current draft. Do not remove or change fields, skills or bullets "
+        "unless the instruction requires it, and never introduce facts that are not supported "
+        f"by the current draft or the resume text (tag genuinely inferred claims with {VERIFY_TAG})."
     )
 
 
@@ -707,13 +941,115 @@ def _iteration_number(request: ResumeDraftRequest) -> int:
         return 2
 
 
+def _stage_initial_missing_skills(
+    draft: Dict[str, Any],
+    suggested_groups: List[Dict[str, Any]],
+    missing_skills: List[str],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Iteration-1 contract: missing skills never touch the CV.
+
+    Strips any unverified ``request.missing_skills`` the model leaked into
+    ``draft.technicalskills`` (case-insensitive exact match, empty categories
+    dropped) and stages them — together with the sanitizer-produced groups —
+    into semantically categorized ``suggested_skill_groups`` for interactive
+    review in the Garud popover.
+    """
+    missing_keys = {
+        _clean_skill_text(skill).lower() for skill in missing_skills or [] if _clean_skill_text(skill)
+    }
+    if missing_keys:
+        kept: List[Dict[str, Any]] = []
+        for category in draft["technicalskills"]:
+            skills = [
+                skill
+                for skill in category["skillList"]
+                if skill.strip().lower() not in missing_keys
+            ]
+            if skills:
+                kept.append({"category": category["category"], "skillList": skills})
+        draft["technicalskills"] = kept
+
+    cv_skill_keys = {
+        skill.strip().lower()
+        for category in draft["technicalskills"]
+        for skill in category["skillList"]
+    }
+    index = _make_group_index()
+    for group in suggested_groups or []:
+        for skill in group.get("skills", []):
+            _add_skill_to_group_index(index, group.get("category", ""), skill)
+    for raw_skill in missing_skills or []:
+        clean = _clean_skill_text(raw_skill)
+        if clean and clean.lower() not in cv_skill_keys:
+            _add_skill_to_group_index(
+                index, _semantic_category_for_skill(clean), clean
+            )
+    return draft, index[1]
+
+
+def _enforce_monotonic_skill_preservation(
+    old_draft: Any, new_draft: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Monotonic evolution guarantee for refinement turns (Iteration 2+).
+
+    Every skill present in ``current_draft``'s ``technicalskills`` — i.e. the
+    user's verified stack plus anything they explicitly accepted from the
+    staging pool — is re-injected into the refined draft (under its matching
+    category, or a recreated one) when the model dropped it. Refinements can
+    therefore only ever ADD skills, never silently remove user progress.
+    """
+    if not isinstance(old_draft, dict):
+        return new_draft
+    old_tech = old_draft.get("technicalskills")
+    if not isinstance(old_tech, list):
+        return new_draft
+
+    old_index: Dict[str, Tuple[str, str]] = {}
+    for category in old_tech:
+        if not isinstance(category, dict):
+            continue
+        category_name = _as_str(category.get("category")) or "General"
+        raw_skills = category.get("skillList")
+        raw_skills = raw_skills if isinstance(raw_skills, list) else ([raw_skills] if raw_skills else [])
+        for raw_skill in raw_skills:
+            clean = _as_str(raw_skill)
+            if clean:
+                old_index.setdefault(clean.strip().lower(), (clean, category_name))
+
+    present = {
+        skill.strip().lower()
+        for category in new_draft["technicalskills"]
+        for skill in category["skillList"]
+    }
+    for key, (skill, category_name) in old_index.items():
+        if key in present:
+            continue
+        target = next(
+            (
+                category
+                for category in new_draft["technicalskills"]
+                if category["category"].strip().lower() == category_name.lower()
+            ),
+            None,
+        )
+        if target is None:
+            target = {"category": category_name, "skillList": []}
+            new_draft["technicalskills"].append(target)
+        if skill not in target["skillList"]:
+            target["skillList"].append(skill)
+    return new_draft
+
+
 def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
     """Generate or iteratively refine a source-grounded resume draft via NVIDIA NIM.
 
     Initial mode (``current_draft is None``) extracts every fact strictly from
-    ``request.resume_text``; refinement mode treats ``current_draft`` as the source
-    of truth and applies ``refinement_instruction`` surgically. The raw model JSON
-    is always passed through :func:`sanitize_resume_draft` before being returned.
+    ``request.resume_text`` and stages unverified missing skills into
+    ``suggested_skill_groups`` (never into ``draft.technicalskills``);
+    refinement mode treats ``current_draft`` — the latest live form JSON — as
+    the sole authoritative state, applies ``refinement_instruction``
+    surgically, and deterministically preserves every prior skill. The raw
+    model JSON is always passed through :func:`sanitize_resume_draft`.
 
     If the primary model (``NVIDIA_RESUME_MODEL``, default Qwen) errors upstream,
     the call is retried once with ``NVIDIA_FALLBACK_MODEL`` (default Gemma, no
@@ -723,13 +1059,14 @@ def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
     client = _create_nim_client()
     model = _resume_model_name()
     fallback_model = _fallback_model_name()
+    is_refinement = request.current_draft is not None
     user_prompt = (
         _build_refinement_user_prompt(request)
-        if request.current_draft is not None
+        if is_refinement
         else _build_initial_user_prompt(request)
     )
     messages = [
-        {"role": "system", "content": _build_system_prompt()},
+        {"role": "system", "content": _build_system_prompt("refine" if is_refinement else "initial")},
         {"role": "user", "content": user_prompt},
     ]
     try:
@@ -756,5 +1093,23 @@ def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
     if choices:
         content = getattr(getattr(choices[0], "message", None), "content", "") or ""
     raw = _extract_json_object(content)
-    draft, warnings = sanitize_resume_draft(raw)
-    return ResumeDraftResponse(draft=draft, warnings=warnings, iteration=_iteration_number(request))
+    draft, warnings, suggested_groups = sanitize_resume_draft(raw)
+    iteration = _iteration_number(request)
+
+    if iteration == 1:
+        # Iteration 1: guarantee zero premature CV injection — missing skills
+        # are deterministically staged for interactive review, never printed.
+        draft, suggested_groups = _stage_initial_missing_skills(
+            draft, suggested_groups, request.missing_skills
+        )
+    else:
+        # Iteration 2+: current_draft is the strict canonical base — re-inject
+        # any skill the model dropped so refinements evolve monotonically.
+        _enforce_monotonic_skill_preservation(request.current_draft, draft)
+
+    return ResumeDraftResponse(
+        draft=draft,
+        warnings=warnings,
+        iteration=iteration,
+        suggested_skill_groups=[SuggestedSkillGroup(**group) for group in suggested_groups],
+    )

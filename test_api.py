@@ -130,16 +130,39 @@ def _test_generate_resume_draft_mocked_nim() -> None:
         assert kwargs["temperature"] == 0.2
         assert kwargs["response_format"] == {"type": "json_object"}
         assert kwargs["messages"][0]["role"] == "system"
+        # Iteration 1: the missing skill is staged for review, never on the CV.
+        cv_skills = {s for cat in response.draft["technicalskills"] for s in cat["skillList"]}
+        assert "power bi" not in {s.lower() for s in cv_skills}
+        assert [g.model_dump() for g in response.suggested_skill_groups] == [
+            {"category": "Data & BI Tools", "skills": ["power bi"]}
+        ], response.suggested_skill_groups
 
-        # Refinement turn: current_draft + instruction -> iteration increments.
+        # Refinement turn (resume_text omitted — current_draft is authoritative):
+        # iteration increments and user-accepted skills survive monotonically.
+        fake_client.chat.completions.create.return_value = _fake_nim_completion(
+            json.dumps(
+                {
+                    "firstname": "Ada",
+                    "lastname": "Lovelace",
+                    "technicalskills": [{"category": "Languages", "skillList": ["Python"]}],
+                }
+            )
+        )
+        user_accepted = json.loads(json.dumps(response.draft))
+        user_accepted["technicalskills"][0]["skillList"].append("Power BI")
         refined = ResumeDraftRequest(
-            resume_text=request.resume_text,
             job_description=JD_TEXT,
-            current_draft=response.draft,
+            current_draft=user_accepted,
             refinement_instruction="Quantify bullets with metrics",
         )
         response2 = resume_gen.generate_resume_draft(refined)
         assert response2.iteration == 2
+        refined_skills = {
+            s for cat in response2.draft["technicalskills"] for s in cat["skillList"]
+        }
+        assert "Power BI" in refined_skills and "SQL" in refined_skills, refined_skills
+        refine_kwargs = fake_client.chat.completions.create.call_args.kwargs
+        assert "SOLE AUTHORITATIVE STATE" in refine_kwargs["messages"][0]["content"]
 
         # Unparseable model output -> ResumeGeneratorUpstreamError (endpoint maps to 502).
         fake_client.chat.completions.create.return_value = _fake_nim_completion("sorry, no JSON here")
@@ -149,7 +172,10 @@ def _test_generate_resume_draft_mocked_nim() -> None:
         except resume_gen.ResumeGeneratorUpstreamError:
             pass
 
-    print("generate_resume_draft mocked-NIM flow: iteration 1 -> 2, 503/502 paths -> PASSED")
+    print(
+        "generate_resume_draft mocked-NIM flow: iteration 1 staging -> 2 monotonic, "
+        "503/502 paths -> PASSED"
+    )
 
 
 def main() -> None:
@@ -239,7 +265,8 @@ def main() -> None:
         ],
         "experiences": [
             {"jobtitle": "Data Intern", "employer": "Acme Corp", "startDate": "2023-06",
-             "endDate": "2023-08-15", "jobdescription": "Built dashboards with Python and SQL",
+             "endDate": "2023-08-15",
+             "jobdescription": "Built dashboards with Python and SQL [VERIFY]",
              "isCurrent": False}
         ],
         "projects": [
@@ -256,25 +283,52 @@ def main() -> None:
     }
 
     def _fake_generate(request: ResumeDraftRequest) -> ResumeDraftResponse:
-        draft, warnings = sanitize_resume_draft(raw_draft)
-        return ResumeDraftResponse(draft=draft, warnings=warnings, iteration=1)
+        draft, warnings, suggested_groups = sanitize_resume_draft(raw_draft)
+        return ResumeDraftResponse(
+            draft=draft, warnings=warnings, iteration=1, suggested_skill_groups=suggested_groups
+        )
 
     for route in ("/generate-resume-draft", "/api/generate-resume-draft"):
         with patch("main.generate_resume_draft", side_effect=_fake_generate):
             res = client.post(route, json=draft_request)
         assert res.status_code == 200, f"{route} returned {res.status_code}: {res.text}"
         payload = res.json()
-        assert set(payload) == {"draft", "warnings", "iteration"}
+        assert set(payload) == {"draft", "warnings", "iteration", "suggested_skill_groups"}
         assert payload["iteration"] == 1
         draft = payload["draft"]
         assert list(draft.keys()) == list(TOP_LEVEL_KEYS)
         assert draft["lastname"] == ""
         assert draft["education"][0]["startDate"] == "2019-08-01"
         assert len(draft["projects"][0]["skillstack"]) == 5
+        # Legacy "Suggested Skills [VERIFY]" category never reaches the CV —
+        # its skills are staged semantically in suggested_skill_groups instead.
         cats = [t["category"] for t in draft["technicalskills"]]
-        assert cats == ["Languages", "Suggested Skills [VERIFY]"]
+        assert cats == ["Languages"], cats
+        assert payload["suggested_skill_groups"] == [
+            {"category": "Data & BI Tools", "skills": ["Power BI", "Tableau"]}
+        ], payload["suggested_skill_groups"]
         assert any("[VERIFY]" in w for w in payload["warnings"])
         print(f"{route}: draft OK (iteration={payload['iteration']}, warnings={len(payload['warnings'])})")
+
+    # Refinement turn: resume_text may be empty when current_draft is provided
+    # (progressive state continuity — current_draft is the canonical base).
+    refine_body = {
+        "resume_text": "",
+        "job_description": JD_TEXT,
+        "current_draft": {
+            "technicalskills": [{"category": "Languages", "skillList": ["Python"]}]
+        },
+        "refinement_instruction": "Polish bullets",
+    }
+
+    def _fake_refine(request: ResumeDraftRequest) -> ResumeDraftResponse:
+        assert request.current_draft is not None
+        return ResumeDraftResponse(draft=request.current_draft, warnings=[], iteration=2)
+
+    with patch("main.generate_resume_draft", side_effect=_fake_refine):
+        res = client.post("/generate-resume-draft", json=refine_body)
+    assert res.status_code == 200, res.text
+    assert res.json()["iteration"] == 2
 
     # 503 when NVIDIA_API_KEY is missing (config error surfaced by the endpoint).
     with patch(
