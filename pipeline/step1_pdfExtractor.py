@@ -1,10 +1,21 @@
-"""Layout-aware text extraction for resume PDFs.
+"""Multi-stage text extraction for resume PDFs.
 
-The extractor uses PyMuPDF for fast text and span geometry, then orders the
-positioned lines by page region and detected columns. It intentionally does
-not perform OCR: image-only PDFs are reported to the caller.
+The extractor runs a fallback chain of text engines and accepts the first
+result that survives normalization (NFKC + whitespace collapse) with at
+least 30 alphanumeric characters:
 
-Dependency: ``pip install pymupdf``
+1. Layout-aware PyMuPDF (span geometry ordered by page region & columns —
+   MuPDF decodes Skia/Chrome subsetted CID ``ToUnicode`` font maps natively).
+2. Plain PyMuPDF ``page.get_text("text", sort=True)`` reading-order text.
+3. Layout-aware pdfplumber/pdfminer.six character boxes through the same
+   column/region ordering.
+4. Plain pdfplumber ``page.extract_text()`` per page.
+
+Structural failures (encrypted, corrupted, zero pages) abort the chain
+immediately. It intentionally does not perform OCR: genuinely image-only
+PDFs (no vector text layer) are reported to the caller.
+
+Dependencies: ``pip install pymupdf pdfplumber`` (either one is sufficient)
 """
 
 from __future__ import annotations
@@ -654,50 +665,206 @@ def _extract_page_text(page: Any, *, pdfplumber_backend: bool = False) -> str:
     return "".join(output).strip()
 
 
+class _PdfStructureError(ValueError):
+    """Fatal PDF-structure problem (encrypted, corrupted, or zero pages).
+
+    No extraction engine can recover from these, so the fallback chain
+    re-raises them immediately instead of trying the next stage. Subclasses
+    ``ValueError`` so every existing caller (``main.py`` HTTP 400 mapping,
+    the CLI) keeps behaving exactly as before.
+    """
+
+
+# Browser/Skia PDFs legitimately contain typographic characters (–, •, ') that
+# are not [A-Za-z0-9]; the readability gate therefore counts ONLY alphanumerics
+# and never rejects a document because of its punctuation or valid UTF-8 symbols.
+_MIN_READABLE_ALNUM_CHARS = 30
+
+
+def _readable_alnum_count(text: str) -> int:
+    """Return the number of ASCII alphanumeric characters in ``text``."""
+    return len(re.findall(r"[A-Za-z0-9]", text))
+
+
+def _normalize_extracted_text(text: str) -> str:
+    """Normalize Unicode and collapse excessive whitespace across a document.
+
+    Applies NFKC normalization (compatibility-glyph composition/decomposition),
+    collapses runs of spaces/tabs/no-break spaces and 3+ consecutive blank
+    lines, and preserves valid typographic characters such as en dashes (–),
+    bullets (•) and curly apostrophes (') exactly as extracted.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t\u00a0\u2000-\u200a\u202f\u205f]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _extract_with_pymupdf_layout(pdf_bytes: bytes) -> str:
+    """Stage 1 — layout-aware PyMuPDF extraction (region/column ordering).
+
+    MuPDF decodes Skia/Chrome subsetted-font CID ``ToUnicode`` maps natively;
+    the geometry pass then orders spans into columns, regions and paragraphs.
+    """
+    document = None
+    try:
+        try:
+            document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        except Exception as exc:
+            raise _PdfStructureError(
+                "Unable to open the PDF; it may be corrupted or not a valid PDF."
+            ) from exc
+
+        if getattr(document, "is_encrypted", False) or getattr(document, "needs_pass", False):
+            raise _PdfStructureError(
+                "The PDF is encrypted or password-protected; provide an unlocked PDF."
+            )
+
+        try:
+            page_count = int(document.page_count)
+        except Exception as exc:
+            raise _PdfStructureError("The PDF is corrupted or unreadable.") from exc
+        if page_count <= 0:
+            raise _PdfStructureError("The PDF contains no pages.")
+
+        page_texts: list[str] = []
+        for page_number in range(page_count):
+            try:
+                page = document.load_page(page_number)
+                page_texts.append(_clean_extracted_text(_extract_page_text(page)))
+            except Exception:
+                # A single unreadable page must not sink the whole document;
+                # the remaining pages still contribute, and the later fallback
+                # stages get a chance to recover any skipped content.
+                continue
+
+        return _clean_extracted_text("\n\n".join(text for text in page_texts if text))
+    finally:
+        if document is not None:
+            document.close()
+
+
+def _extract_with_pymupdf_sorted(pdf_bytes: bytes) -> str:
+    """Stage 2 — plain PyMuPDF text extraction in reading order.
+
+    ``page.get_text("text", sort=True)`` is the simplest MuPDF extraction
+    mode and natively decodes Skia/Chrome subsetted-font CID ``ToUnicode``
+    maps; it is used when the layout-aware pass yields nothing readable.
+    """
+    document = None
+    try:
+        try:
+            document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        except Exception as exc:
+            raise _PdfStructureError(
+                "Unable to open the PDF; it may be corrupted or not a valid PDF."
+            ) from exc
+        if getattr(document, "is_encrypted", False) or getattr(document, "needs_pass", False):
+            raise _PdfStructureError(
+                "The PDF is encrypted or password-protected; provide an unlocked PDF."
+            )
+        page_texts = [
+            document.load_page(page_number).get_text("text", sort=True)
+            for page_number in range(int(document.page_count))
+        ]
+    finally:
+        if document is not None:
+            document.close()
+    return _clean_extracted_text(
+        "\n\n".join(text for text in page_texts if text and text.strip())
+    )
+
+
 def _extract_with_pdfplumber(pdf_bytes: bytes) -> str:
-    """Run the same coordinate ordering through pdfplumber's character boxes."""
-    if pdfplumber is None:
-        raise RuntimeError(
-            "Install PyMuPDF (recommended) or pdfplumber to extract PDF text."
-        )
+    """Stage 3 — layout-aware pdfplumber (pdfminer.six) character boxes.
+
+    Runs the same coordinate ordering through pdfminer.six's character-level
+    data. Used when MuPDF is unavailable or when a page's text lines were
+    emitted as separate, slightly offset glyph runs (e.g. LaTeX resumes).
+    """
     try:
         with pdfplumber.open(BytesIO(pdf_bytes)) as document:
             if not document.pages:
-                raise ValueError("The PDF contains no pages.")
-            pages = [
-                _clean_extracted_text(
-                    _extract_page_text(page, pdfplumber_backend=True)
-                )
-                for page in document.pages
-            ]
-    except ValueError:
+                raise _PdfStructureError("The PDF contains no pages.")
+            try:
+                pages = [
+                    _clean_extracted_text(
+                        _extract_page_text(page, pdfplumber_backend=True)
+                    )
+                    for page in document.pages
+                ]
+            except _PdfStructureError:
+                raise
+            except Exception:
+                # Layout pass failed for this engine; return empty so the
+                # plain-text pdfplumber stage can still attempt recovery.
+                return ""
+    except _PdfStructureError:
         raise
     except Exception as exc:
         message = str(exc).lower()
         if "password" in message or "encrypt" in message:
-            raise ValueError(
+            raise _PdfStructureError(
                 "The PDF is encrypted or password-protected; provide an unlocked PDF."
             ) from exc
-        raise ValueError(
+        raise _PdfStructureError(
             "Unable to read the PDF; it may be corrupted or password-protected."
         ) from exc
 
-    result = _clean_extracted_text("\n\n".join(text for text in pages if text))
-    if not result:
-        raise ValueError(
-            "The PDF contains no extractable text. It may be empty or scanned/image-only; "
-            "OCR is not enabled in this extractor."
-        )
-    return result
+    return _clean_extracted_text("\n\n".join(text for text in pages if text))
+
+
+def _extract_with_pdfplumber_plain(pdf_bytes: bytes) -> str:
+    """Stage 4 — plain pdfplumber ``page.extract_text()`` fallback.
+
+    The simplest pdfminer.six extraction; a last-resort text-layer reader
+    before the chain gives up.
+    """
+    page_texts: list[str] = []
+    try:
+        with pdfplumber.open(BytesIO(pdf_bytes)) as document:
+            if not document.pages:
+                raise _PdfStructureError("The PDF contains no pages.")
+            for page in document.pages:
+                try:
+                    page_texts.append(page.extract_text() or "")
+                except Exception:
+                    continue
+    except _PdfStructureError:
+        raise
+    except Exception as exc:
+        message = str(exc).lower()
+        if "password" in message or "encrypt" in message:
+            raise _PdfStructureError(
+                "The PDF is encrypted or password-protected; provide an unlocked PDF."
+            ) from exc
+        raise _PdfStructureError(
+            "Unable to read the PDF; it may be corrupted or password-protected."
+        ) from exc
+
+    return _clean_extracted_text(
+        "\n\n".join(text for text in page_texts if text.strip())
+    )
 
 
 def extract_text_from_pdf(pdf_bytes: bytes) -> str:
     """Extract readable text from a machine-readable PDF byte string.
 
-    Pages are processed independently, in their original order. Each page is
-    split into layout regions at full-width lines and columns at geometrically
-    supported whitespace gutters. Unicode is normalized to NFKC and private-
-    use glyphs are removed.
+    Multi-stage fallback chain — each stage's output is NFKC-normalized and
+    whitespace-collapsed, and is accepted only when it contains at least
+    ``_MIN_READABLE_ALNUM_CHARS`` (30) alphanumeric characters:
+
+    1. Layout-aware PyMuPDF (region/column ordering; MuPDF decodes Skia/
+       Chrome CID ``ToUnicode`` font maps natively).
+    2. Plain PyMuPDF ``page.get_text("text", sort=True)`` reading-order text.
+    3. Layout-aware pdfplumber character boxes.
+    4. Plain pdfplumber ``page.extract_text()``.
+
+    Structural failures (encrypted, corrupted, zero pages) abort the chain
+    immediately; a stage that raises or yields text-poor output simply falls
+    through to the next engine. Valid UTF-8 typographic characters (–, •, ')
+    never count against readability — only the alphanumeric total is gated.
 
     Args:
         pdf_bytes: Complete contents of a PDF file.
@@ -707,57 +874,41 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> str:
 
     Raises:
         ValueError: If the input is empty, invalid, encrypted, unreadable, or
-            contains no extractable text. Scanned PDFs require a separate OCR
-            step and are intentionally rejected here.
+            no stage produced readable text. Scanned/image-only PDFs (no
+            vector text layer) require a separate OCR step and are
+            intentionally rejected here.
     """
     if not isinstance(pdf_bytes, (bytes, bytearray, memoryview)) or not pdf_bytes:
         raise ValueError("PDF input is empty or was not provided as bytes.")
 
     pdf_data = bytes(pdf_bytes)
-    if pymupdf is None:
-        return _extract_with_pdfplumber(pdf_data)
 
-    document = None
-    try:
+    stages: list[Any] = []
+    if pymupdf is not None:
+        stages.append(_extract_with_pymupdf_layout)
+        stages.append(_extract_with_pymupdf_sorted)
+    if pdfplumber is not None:
+        stages.append(_extract_with_pdfplumber)
+        stages.append(_extract_with_pdfplumber_plain)
+    if not stages:
+        raise ValueError(
+            "Install PyMuPDF (recommended) or pdfplumber to extract PDF text."
+        )
+
+    for stage in stages:
         try:
-            document = pymupdf.open(stream=pdf_data, filetype="pdf")
-        except Exception as exc:
-            raise ValueError(
-                "Unable to open the PDF; it may be corrupted or not a valid PDF."
-            ) from exc
+            text = _normalize_extracted_text(stage(pdf_data))
+        except _PdfStructureError:
+            raise  # Encrypted/corrupt/empty PDFs: no other engine can fix them.
+        except Exception:
+            continue  # A broken stage must not hide a working fallback.
+        if _readable_alnum_count(text) >= _MIN_READABLE_ALNUM_CHARS:
+            return text
 
-        if getattr(document, "is_encrypted", False) or getattr(document, "needs_pass", False):
-            raise ValueError(
-                "The PDF is encrypted or password-protected; provide an unlocked PDF."
-            )
-
-        try:
-            page_count = int(document.page_count)
-        except Exception as exc:
-            raise ValueError("The PDF is corrupted or unreadable.") from exc
-        if page_count <= 0:
-            raise ValueError("The PDF contains no pages.")
-
-        page_texts: list[str] = []
-        for page_number in range(page_count):
-            try:
-                page = document.load_page(page_number)
-                page_texts.append(_clean_extracted_text(_extract_page_text(page)))
-            except Exception as exc:
-                raise ValueError(
-                    f"Could not read PDF page {page_number + 1}; the file may be corrupted."
-                ) from exc
-
-        result = _clean_extracted_text("\n\n".join(text for text in page_texts if text))
-        if not result:
-            raise ValueError(
-                "The PDF contains no extractable text. It may be empty or scanned/image-only; "
-                "OCR is not enabled in this extractor."
-            )
-        return result
-    finally:
-        if document is not None:
-            document.close()
+    raise ValueError(
+        "The PDF contains no extractable text. It may be empty or scanned/image-only; "
+        "OCR is not enabled in this extractor."
+    )
 
 
 def _main(argv: list[str] | None = None) -> int:
