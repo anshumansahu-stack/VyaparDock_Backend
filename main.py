@@ -143,9 +143,13 @@ async def health() -> HealthResponse:
     tags=["Analysis"],
 )
 async def analyse_resume(
-    resume_file: UploadFile = File(
-        ...,
-        description="Candidate resume in PDF format (max 5 MB).",
+    resume_file: UploadFile | None = File(
+        None,
+        description="Candidate resume in PDF format (max 5 MB). Omit when supplying resume_text.",
+    ),
+    resume_text: str | None = Form(
+        None,
+        description="Pre-extracted resume plain text (Resume Builder live-draft Re-Audit handoff). Used only when resume_file is omitted.",
     ),
     job_description: str = Form(
         ...,
@@ -160,56 +164,74 @@ async def analyse_resume(
         description="Optional job title override; extracted from the JD if omitted.",
     ),
 ) -> AnalyseResponse:
-    """Analyze an uploaded resume PDF against a submitted job description."""
-    filename = resume_file.filename or ""
-    content_type = (resume_file.content_type or "").strip().lower()
-    if (
-        not filename.lower().endswith(".pdf")
-        or content_type not in _ALLOWED_PDF_CONTENT_TYPES
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Only PDF files (.pdf) are supported.",
-        )
+    """Analyze a resume against a submitted job description.
 
-    file_bytes = await resume_file.read()
-    if not file_bytes:
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded PDF file is empty.",
-        )
-    if len(file_bytes) > _MAX_PDF_BYTES:
-        raise HTTPException(
-            status_code=400,
-            detail="PDF file size exceeds the 5 MB limit.",
-        )
-
+    Accepts EITHER an uploaded PDF (``resume_file``) OR pre-extracted plain
+    text (``resume_text`` — the Resume Builder's live-draft Re-Audit handoff).
+    When both are present the PDF wins, so existing callers are unaffected.
+    """
     if len(job_description.strip()) < 20:
         raise HTTPException(
             status_code=400,
             detail="Job description is too short. Please provide at least 20 characters.",
         )
 
-    try:
-        resume_text = extract_text_from_pdf(file_bytes)
-    except Exception as exc:
+    if resume_file is not None:
+        filename = resume_file.filename or ""
+        content_type = (resume_file.content_type or "").strip().lower()
+        if (
+            not filename.lower().endswith(".pdf")
+            or content_type not in _ALLOWED_PDF_CONTENT_TYPES
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Only PDF files (.pdf) are supported.",
+            )
+
+        file_bytes = await resume_file.read()
+        if not file_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded PDF file is empty.",
+            )
+        if len(file_bytes) > _MAX_PDF_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail="PDF file size exceeds the 5 MB limit.",
+            )
+
+        try:
+            resume_source_text = extract_text_from_pdf(file_bytes)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Could not extract readable text from the uploaded PDF. Ensure it is "
+                    "not password-protected or a scanned image."
+                ),
+            ) from exc
+        if not isinstance(resume_source_text, str) or not resume_source_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Could not extract readable text from the uploaded PDF. Ensure it is "
+                    "not password-protected or a scanned image."
+                ),
+            )
+    elif resume_text is not None and resume_text.strip():
+        # Live-draft Re-Audit handoff: score the builder's serialized text
+        # directly — no PDF round-trip, no extraction stage.
+        resume_source_text = resume_text
+    else:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Could not extract readable text from the uploaded PDF. Ensure it is "
-                "not password-protected or a scanned image."
-            ),
-        ) from exc
-    if not isinstance(resume_text, str) or not resume_text.strip():
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Could not extract readable text from the uploaded PDF. Ensure it is "
-                "not password-protected or a scanned image."
+                "Provide either a PDF resume_file or a non-empty resume_text "
+                "(pre-extracted resume text)."
             ),
         )
 
-    cleaned_resume = clean_text(resume_text)
+    cleaned_resume = clean_text(resume_source_text)
     cleaned_jd = clean_text(job_description)
     if not cleaned_resume.strip():
         raise HTTPException(
@@ -265,9 +287,9 @@ async def analyse_resume(
         job_title=job_title,
         jd_skill_count=jd_skill_count,
         matched_skill_count=matched_skill_count,
-        resume_char_count=len(resume_text),
+        resume_char_count=len(resume_source_text),
         jd_char_count=len(job_description),
-        extracted_resume_text=resume_text,
+        extracted_resume_text=resume_source_text,
     )
 
 
