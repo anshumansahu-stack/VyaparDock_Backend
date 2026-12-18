@@ -11,12 +11,23 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from auth_session import get_current_user
-from auth_vault_schemas import VaultPayload, VaultResponse
+from auth_vault_schemas import (
+    ProjectIngestRequest,
+    ProjectIngestResponse,
+    VaultPayload,
+    VaultResponse,
+)
+from pipeline.step6_resumeGenerator import (
+    ResumeGeneratorConfigError,
+    ResumeGeneratorUpstreamError,
+)
+from pipeline.step7_projectIngest import generate_project_ingest
 from vault_store import (
     compute_completion,
     completion_band,
@@ -51,3 +62,31 @@ async def put_vault(
     stored = await save_vault_document(str(user["google_sub"]), cleaned)
     completion = compute_completion(stored)
     return VaultResponse(vault=stored, completion=completion, band=completion_band(completion))
+
+
+@router.post("/api/vault/projects/ingest", response_model=ProjectIngestResponse)
+async def ingest_project(request: ProjectIngestRequest) -> ProjectIngestResponse:
+    """Subphase 2C — Garud smart project ingestion (stateless AI transform; no DB writes).
+
+    Turns a technical project's README.md — or a non-technical project's
+    proof-of-work link (+ optional notes) — into reviewable
+    ``{ bullets, suggestedSkills, warnings }``; the frontend lets the user
+    accept/merge skills instead of blindly overwriting manual edits. Error
+    mapping mirrors the /generate-resume-draft house pattern: 400 invalid
+    proofUrl / empty input, 503 unconfigured NVIDIA NIM, 502 unparseable
+    upstream output.
+    """
+    proof_url = (request.proofUrl or "").strip()
+    if proof_url and not re.match(r"^https?://", proof_url, re.IGNORECASE):
+        raise HTTPException(
+            status_code=400,
+            detail="proofUrl must be an http(s) URL (e.g. https://drive.google.com/...).",
+        )
+    try:
+        return generate_project_ingest(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ResumeGeneratorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ResumeGeneratorUpstreamError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

@@ -1097,3 +1097,213 @@ def test_step11_google_auth_vault_and_completion():
 
 
 test_step11_google_auth_vault_and_completion()
+
+
+## Step 12: Smart Project Ingestion (Subphase 2C) — Garud README/proof analysis with
+##          zero-hallucination guardrails + canonical skill sanitization (mocked NIM)
+def test_step12_project_ingest():
+    import os
+
+    # pipeline.* instance — the SAME module the app's vault_routes endpoint calls.
+    import pipeline.step7_projectIngest as step7
+    from auth_vault_schemas import ProjectIngestRequest
+    from vault_store import sanitize_vault_payload
+
+    README = (
+        "# Netflix EDA Pipeline\n"
+        "Built an EDA pipeline on the Netflix titles dataset using Python, Pandas and Matplotlib.\n"
+        "Cleaned 8,800 records with NumPy and loaded results into PostgreSQL.\n"
+        "Visualized trends with Power BI and tracked versions using Git and GitHub.\n"
+    )
+
+    print("\n===== STEP 12: SMART PROJECT INGESTION (GARUD README/PROOF) =====")
+
+    # --- 1. Technical README parsing + canonical sanitization + zero hallucination
+    client = MagicMock()
+    client.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "bullets": [
+                    "Analyzed 8,800 Netflix records with Python to surface content trends.",
+                    "Built PostgreSQL loading scripts and Power BI dashboards for stakeholders.",
+                ],
+                # 'kubernetes' is NOT in the README → the guardrail must drop it.
+                "candidate_skills": ["python", "postgresql", "power bi", "kubernetes"],
+            }
+        )
+    )
+    request = ProjectIngestRequest(
+        projectType="technical",
+        title="Netflix EDA",
+        rawText=README,
+        existingSkills=["Git"],
+    )
+    with patch.object(step7, "_create_nim_client", return_value=client):
+        result = step7.generate_project_ingest(request)
+    assert 2 <= len(result.bullets) <= 4, "Step 12 failed: bullet-count contract broken"
+    suggested = result.suggestedSkills
+    # Deterministic dictionary scan finds every explicitly-present term with the
+    # industry-standard casing (NumPy/PandAs come from the README text itself).
+    assert "PostgreSQL" in suggested, f"Step 12 failed: PostgreSQL missing: {suggested}"
+    assert "Power BI" in suggested, f"Step 12 failed: Power BI missing: {suggested}"
+    assert "NumPy" in suggested, f"Step 12 failed: NumPy missing: {suggested}"
+    # Zero hallucination: the AI-suggested 'kubernetes' is absent from the source
+    # → dropped from suggestedSkills AND flagged in warnings.
+    assert not any(skill.lower() == "kubernetes" for skill in suggested), (
+        "Step 12 failed: hallucinated skill suggested"
+    )
+    assert any("kubernetes" in warning.lower() for warning in result.warnings), (
+        "Step 12 failed: dropped-skill warning missing"
+    )
+    # Existing-skill dedupe: 'Git' is owned (existingSkills) → never re-suggested,
+    # while 'GitHub' (a different dictionary key) still surfaces.
+    assert "Git" not in suggested, "Step 12 failed: owned skill re-suggested"
+    assert "GitHub" in suggested, f"Step 12 failed: GitHub missing: {suggested}"
+    assert any("already in your vault" in warning for warning in result.warnings), (
+        "Step 12 failed: existing-skill dedupe warning missing"
+    )
+
+    # --- 2. Fabricated metrics are FLAGGED (never silently accepted)
+    client2 = MagicMock()
+    client2.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "bullets": [
+                    "Increased viewer retention by 42% through dashboards.",
+                    "Cleaned 8,800 records with NumPy for the analysis.",
+                ],
+                "candidate_skills": [],
+            }
+        )
+    )
+    with patch.object(step7, "_create_nim_client", return_value=client2):
+        result2 = step7.generate_project_ingest(
+            ProjectIngestRequest(projectType="technical", rawText=README)
+        )
+    assert any("42" in warning for warning in result2.warnings), (
+        f"Step 12 failed: fabricated metric not flagged: {result2.warnings}"
+    )
+    assert not any("8,800" in warning for warning in result2.warnings), (
+        "Step 12 failed: source-present metric falsely flagged"
+    )
+
+    # --- 3. Canonical sanitizer enforcement on sloppy source text + ≤25-char rule
+    sloppy = (
+        "used PostGreSQL, powerbi, FASTAPI and mysql daily; also tried "
+        "SuperLongAnalyticsToolSuite for one sprint"
+    )
+    client3 = MagicMock()
+    client3.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"bullets": ["Automated reporting pipelines."], "candidate_skills": []})
+    )
+    with patch.object(step7, "_create_nim_client", return_value=client3):
+        result3 = step7.generate_project_ingest(
+            ProjectIngestRequest(projectType="technical", rawText=sloppy)
+        )
+    suggested3 = result3.suggestedSkills
+    for canonical in ("PostgreSQL", "Power BI", "FastAPI", "MySQL"):
+        assert canonical in suggested3, (
+            f"Step 12 failed: {canonical} missing from {suggested3}"
+        )
+    assert not any("SuperLongAnalyticsToolSuite" in tag for tag in suggested3), (
+        "Step 12 failed: >25-char tag slipped through the canonical rule"
+    )
+
+    # --- 4. HTTP contract: proof-URL validation, 400/422/502/503 mapping + 200 flows
+    http = TestClient(app)
+    ingest_url = "/api/vault/projects/ingest"
+
+    # Non-http(s) proof URLs → 400 (mirrors the client-side validation).
+    bad_url = http.post(ingest_url, json={
+        "projectType": "non_technical", "proofUrl": "ftp://drive.google.com/x",
+    })
+    assert bad_url.status_code == 400, "Step 12 failed: ftp proofUrl not rejected"
+
+    # Technical with empty rawText → 400; nothing to analyze → 400.
+    empty_readme = http.post(ingest_url, json={"projectType": "technical", "rawText": ""})
+    assert empty_readme.status_code == 400, "Step 12 failed: empty technical rawText not rejected"
+    nothing = http.post(ingest_url, json={"projectType": "non_technical"})
+    assert nothing.status_code == 400, "Step 12 failed: empty non-technical input not rejected"
+
+    # Unknown projectType → 422 (Pydantic Literal).
+    bad_type = http.post(ingest_url, json={"projectType": "banana"})
+    assert bad_type.status_code == 422, "Step 12 failed: bad projectType not 422"
+
+    # NIM key missing → 503 (house ConfigError mapping).
+    with patch.dict(os.environ, {"NVIDIA_API_KEY": ""}):
+        no_key = http.post(ingest_url, json={"projectType": "technical", "rawText": README})
+    assert no_key.status_code == 503, f"Step 12 failed: no-key status {no_key.status_code}"
+
+    # Unparseable upstream output → 502.
+    bad_client = MagicMock()
+    bad_client.chat.completions.create.return_value = _fake_completion("not json at all")
+    with patch.object(step7, "_create_nim_client", return_value=bad_client):
+        bad_json = http.post(ingest_url, json={"projectType": "technical", "rawText": README})
+    assert bad_json.status_code == 502, f"Step 12 failed: bad-json status {bad_json.status_code}"
+
+    # Non-technical 200 flow: proof URL WITHOUT rawText → graceful metadata fallback.
+    good_client = MagicMock()
+    good_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "bullets": ["Led a cultural committee to the successful execution of a flagship fest."],
+            "candidate_skills": [],
+        })
+    )
+    with patch.object(step7, "_create_nim_client", return_value=good_client), \
+         patch.object(step7, "_fetch_proof_metadata", return_value=""):
+        fallback = http.post(ingest_url, json={
+            "projectType": "non_technical",
+            "title": "Spring Spree",
+            "proofUrl": "https://drive.google.com/file/d/abc/view",
+        })
+    assert fallback.status_code == 200, f"Step 12 failed: fallback status {fallback.status_code}"
+    body = fallback.json()
+    assert set(body.keys()) == {"bullets", "suggestedSkills", "warnings"}, (
+        "Step 12 failed: response contract keys"
+    )
+    assert body["bullets"], "Step 12 failed: bullets empty on proof-URL flow"
+    assert any("proof url" in w.lower() for w in body["warnings"]), (
+        "Step 12 failed: fetch-fallback warning missing"
+    )
+
+    # Metadata available → no fallback warning.
+    with patch.object(step7, "_create_nim_client", return_value=good_client), \
+         patch.object(step7, "_fetch_proof_metadata", return_value="Page title: Spring Spree Fest"):
+        with_meta = http.post(ingest_url, json={
+            "projectType": "non_technical",
+            "proofUrl": "https://drive.google.com/file/d/abc/view",
+        })
+    assert with_meta.status_code == 200, "Step 12 failed: metadata flow status"
+    assert not any("Could not read the proof URL" in w for w in with_meta.json()["warnings"]), (
+        "Step 12 failed: fallback warning fired despite usable metadata"
+    )
+
+    # --- 5. Vault persistence: extended project fields round-trip (backward compatible)
+    cleaned = sanitize_vault_payload({"projects": [
+        {"projecttitle": "P", "projectType": "non_technical",
+         "proofUrl": " https://x.dev ", "sourceNotes": "notes", "skillstack": ["mysql"]},
+        {"projecttitle": "Legacy"},
+        {"projecttitle": "Weird", "projectType": "banana"},
+    ]})
+    p0, p1, p2 = cleaned["projects"]
+    assert p0["projectType"] == "non_technical", "Step 12 failed: projectType not persisted"
+    assert p0["proofUrl"] == "https://x.dev", "Step 12 failed: proofUrl not trimmed/persisted"
+    assert p0["sourceNotes"] == "notes", "Step 12 failed: sourceNotes not persisted"
+    assert p0["skillstack"] == ["MySQL"], "Step 12 failed: skillstack canonical casing regressed"
+    assert p1["projectType"] == "technical" and p1["proofUrl"] == "" and p1["sourceNotes"] == "", (
+        "Step 12 failed: legacy entry defaults broken"
+    )
+    assert p2["projectType"] == "technical", "Step 12 failed: unknown projectType not coerced"
+
+    print(f"technical ingest bullets: {result.bullets}")
+    print(f"suggested skills (canonical, source-verified): {suggested}")
+    print(f"guardrail warnings: {result.warnings}")
+    print(f"HTTP: bad-url={bad_url.status_code} empty={empty_readme.status_code} "
+          f"nothing={nothing.status_code} bad-type={bad_type.status_code} "
+          f"no-key={no_key.status_code} bad-json={bad_json.status_code} "
+          f"fallback={fallback.status_code} meta={with_meta.status_code}")
+    print(f"vault extensions: {p0['projectType']} | {p0['proofUrl']} | "
+          f"legacy defaults -> {p1['projectType']}/{p1['proofUrl']!r}")
+
+
+test_step12_project_ingest()

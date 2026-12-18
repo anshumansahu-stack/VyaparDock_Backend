@@ -1,0 +1,398 @@
+"""Step 7 — Smart Project Ingestion (Subphase 2C): Garud-powered README/proof analysis.
+
+``POST /api/vault/projects/ingest`` turns a technical project's README.md (or a
+non-technical project's proof-of-work link + optional notes) into:
+
+  • 2-4 crisp, ATS-friendly resume bullets (action-verb led, quantified ONLY
+    with numbers that appear verbatim in the source material), and
+  • ``suggestedSkills`` — candidate tech/domain keywords extracted ONLY when
+    explicitly present in the source, then passed through the SAME canonical
+    skill sanitizer family as the builder/AI-draft pipeline
+    (``_capitalize_skill`` + ``_split_skill_fragments`` + canonicalTags.json),
+    so canonical casing (MySQL, PostgreSQL, FastAPI, Power BI …) and the
+    ≤25-char tag rule are strictly enforced.
+
+Everything is returned as REVIEWABLE suggestions (``{ bullets,
+suggestedSkills, warnings }``) — the endpoint never writes to the vault and
+never overwrites manual edits; the frontend lets the user accept/merge.
+
+House pattern (identical to ``step6_resumeGenerator``): the same NVIDIA NIM
+client factory (``_create_nim_client`` → ``ResumeGeneratorConfigError`` → HTTP
+503), the same model resolution (``NVIDIA_RESUME_MODEL`` with one automatic
+``NVIDIA_FALLBACK_MODEL`` retry), the same ``temperature=0.2`` JSON-object
+response format and ``_extract_json_object`` parsing (→ 502 on unparseable
+output). The deterministic guardrails run AFTER the model, so Garud can never
+silently fabricate: candidate skills not found in the source are dropped
+(with a warning) and bullet metrics absent from the source are flagged.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List
+
+if __package__:
+    from .step6_resumeGenerator import (
+        SKILL_TEXT_MAX_LEN,
+        ResumeGeneratorConfigError,
+        ResumeGeneratorUpstreamError,
+        _CANONICAL_SKILL_TAGS,
+        _capitalize_skill,
+        _create_nim_client,
+        _extract_json_object,
+        _fallback_model_name,
+        _nim_create_kwargs,
+        _resume_model_name,
+        _split_skill_fragments,
+    )
+else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
+    from step6_resumeGenerator import (
+        SKILL_TEXT_MAX_LEN,
+        ResumeGeneratorConfigError,
+        ResumeGeneratorUpstreamError,
+        _CANONICAL_SKILL_TAGS,
+        _capitalize_skill,
+        _create_nim_client,
+        _extract_json_object,
+        _fallback_model_name,
+        _nim_create_kwargs,
+        _resume_model_name,
+        _split_skill_fragments,
+    )
+
+from auth_vault_schemas import ProjectIngestRequest, ProjectIngestResponse
+
+# --- Contract constants --------------------------------------------------------
+INGEST_SOURCE_MAX_CHARS = 12000  # same clamp as step6's resume-text limit
+INGEST_PROOF_METADATA_BYTES = 65536  # hard cap for the proof-URL metadata stream
+BULLET_MIN = 2
+BULLET_MAX = 4
+BULLET_MAX_CHARS = 300
+PROOF_URL_MAX_CHARS = 300
+# Single-letter dictionary keys ("r", "c", …) are skipped by the deterministic
+# scan — they false-positive on ordinary prose; short tags still arrive via
+# verified AI candidates and manual chips.
+_MIN_DICT_SCAN_KEY_LEN = 2
+
+INGEST_SYSTEM_PROMPT = (
+    "You are Garud (🦅 The VyaparBot), VyaparDock's source-grounded project-analysis "
+    "engine. You turn a project's README/notes (or proof-link metadata) into 2-4 crisp, "
+    "high-impact, ATS-friendly resume bullet points plus a list of candidate skills.\n\n"
+    "HARD RULES (zero hallucination):\n"
+    "1. Every bullet starts with a strong action verb (Built, Designed, Analyzed, Led…).\n"
+    "2. Quantify ONLY with numbers that appear VERBATIM in the source material. NEVER "
+    "invent metrics, percentages, budgets, timelines or user counts.\n"
+    "3. NEVER mention tools, frameworks or technologies that are not explicitly named "
+    "in the source material.\n"
+    "4. For non_technical projects focus on impact, coordination and organizational "
+    "outcomes — never inject technical jargon.\n"
+    "5. candidate_skills: ONLY technologies/domain terms explicitly present in the "
+    "source material (verbatim or an obvious casing variant). Empty list when none.\n"
+    "6. Respond with a single JSON object and nothing else: "
+    '{"bullets": [string, ...], "candidate_skills": [string, ...]}'
+)
+
+
+def _build_ingest_user_prompt(request: ProjectIngestRequest, source_text: str) -> str:
+    """Assemble the grounded user prompt — the source material is the ONLY fact base."""
+    parts: List[str] = [f"PROJECT TYPE: {request.projectType}"]
+    title = (request.title or "").strip()
+    if title:
+        parts.append(f"PROJECT TITLE: {title}")
+    existing = [str(skill).strip() for skill in (request.existingSkills or []) if str(skill).strip()]
+    if existing:
+        parts.append(
+            "SKILLS THE USER ALREADY HAS (do NOT re-list these as new suggestions): "
+            + ", ".join(existing[:60])
+        )
+    parts.append(
+        "SOURCE MATERIAL (the only facts you may use):\n```\n"
+        + source_text[:INGEST_SOURCE_MAX_CHARS]
+        + "\n```"
+    )
+    parts.append(
+        "TASK: Return the JSON object "
+        + '{"bullets": [...], "candidate_skills": [...]} with '
+        + f"{BULLET_MIN}-{BULLET_MAX} bullets following every hard rule."
+    )
+    return "\n\n".join(parts)
+
+
+def _clean_bullets(raw_bullets: Any, warnings: List[str]) -> List[str]:
+    """Normalize model bullets: strip leading dashes, clamp length, enforce 2-4."""
+    bullets: List[str] = []
+    if isinstance(raw_bullets, list):
+        for item in raw_bullets:
+            text = str(item or "").strip()
+            # Normalize any leading dash — the vault/builder convention is "– ".
+            text = re.sub(r"^[-–—]\s*", "", text)
+            if not text:
+                continue
+            if len(text) > BULLET_MAX_CHARS:
+                text = text[:BULLET_MAX_CHARS].rstrip()
+            bullets.append(text)
+    if len(bullets) < BULLET_MIN:
+        warnings.append(
+            f"The model returned {len(bullets)} bullet(s); the contract is "
+            f"{BULLET_MIN}-{BULLET_MAX}. Review/edit them manually."
+        )
+    elif len(bullets) > BULLET_MAX:
+        warnings.append(
+            f"The model returned {len(bullets)} bullets; capped to {BULLET_MAX} "
+            "(ATS-friendly limit)."
+        )
+        bullets = bullets[:BULLET_MAX]
+    return bullets
+
+
+def _verify_bullets_against_source(
+    bullets: List[str], source_text: str, warnings: List[str]
+) -> None:
+    """Zero-hallucination guardrail — FLAG (never silently drop) fabricated metrics.
+
+    Any numeric token in a bullet that does not appear in the source material is
+    reported as a warning so the user verifies it before accepting (the
+    'quantified only if numbers appear in rawText' rule).
+    """
+    haystack = source_text.lower()
+    for index, bullet in enumerate(bullets, 1):
+        for number in re.findall(r"\b\d+(?:[.,]\d+)*%?\b", bullet):
+            if number.lower() in haystack:
+                continue
+            if number.replace(",", "").lower() in haystack:
+                continue
+            warnings.append(
+                f"Bullet {index} contains the metric '{number}' which does NOT appear "
+                "in the source material — verify or remove it before accepting "
+                "(zero-hallucination rule)."
+            )
+
+
+def _fetch_proof_metadata(url: str, warnings: List[str]) -> str:
+    """Safe, lightweight proof-URL metadata extraction (title + meta description ONLY).
+
+    Streams at most ``INGEST_PROOF_METADATA_BYTES`` and never parses/executes
+    anything. ANY failure (private Google Drive link, login wall, timeout,
+    oversized/non-HTML body) degrades gracefully: a warning is appended and ''
+    is returned — callers fall back to the user's notes/title. No exception
+    ever escapes this function.
+    """
+    try:
+        import requests  # already a backend dependency (google-auth transport)
+
+        response = requests.get(
+            url,
+            timeout=(3, 6),
+            stream=True,
+            allow_redirects=True,
+            headers={"User-Agent": "VyaparDock-Garud/1.0 (project ingestion)"},
+        )
+        chunks: List[bytes] = []
+        total = 0
+        try:
+            for chunk in response.iter_content(chunk_size=8192):
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= INGEST_PROOF_METADATA_BYTES:
+                    break
+        finally:
+            response.close()
+        html = b"".join(chunks).decode("utf-8", errors="replace")
+        metadata: List[str] = []
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+        if title_match and title_match.group(1).strip():
+            metadata.append("Page title: " + " ".join(title_match.group(1).split())[:160])
+        description = ""
+        for pattern in (
+            r"<meta[^>]+name=[\"']description[\"'][^>]*content=[\"'](.*?)[\"']",
+            r"<meta[^>]+content=[\"'](.*?)[\"'][^>]*name=[\"']description[\"']",
+        ):
+            desc_match = re.search(pattern, html, re.IGNORECASE | re.DOTALL)
+            if desc_match and desc_match.group(1).strip():
+                description = desc_match.group(1).strip()
+                break
+        if description:
+            metadata.append("Meta description: " + " ".join(description.split())[:300])
+        return "\n".join(metadata)
+    except Exception as exc:
+        warnings.append(
+            f"Could not read the proof URL content ({exc.__class__.__name__}) — the "
+            "link may be private or blocked. For Google Drive set sharing to 'Anyone "
+            "with the link'; the analysis continues from your notes/title only."
+        )
+        return ""
+
+
+def _extract_verified_skills(
+    source_text: str,
+    ai_candidates: Any,
+    existing_skills: List[str],
+    warnings: List[str],
+) -> List[str]:
+    """Canonical, source-verified skill extraction — the deterministic guardrail core.
+
+    Pass 1 (deterministic): scan the source for every canonicalTags.json dictionary
+    key (word-boundary regex, case-insensitive, keys >= _MIN_DICT_SCAN_KEY_LEN chars)
+    and collect the industry-standard canonical values ("mysql" -> "MySQL",
+    "power bi" -> "Power BI"). Pass 2 (AI candidates): split via the shared
+    _split_skill_fragments, capitalize via _capitalize_skill and KEEP a fragment
+    only when it explicitly appears in the source text (case-insensitive) —
+    hallucinated tools are dropped with a warning. Every tag obeys the ≤25-char
+    canonical rule (SKILL_TEXT_MAX_LEN), results dedupe case-insensitively and
+    skills the user already owns (existing_skills) are filtered out with a note.
+    """
+    haystack = source_text.lower()
+    suggested: List[str] = []
+    seen: set = set()
+
+    def add(tag: str) -> None:
+        tag = (tag or "").strip()
+        if not tag or len(tag) > SKILL_TEXT_MAX_LEN:
+            return
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            suggested.append(tag)
+
+    # Pass 1 — deterministic dictionary scan (explicit presence by construction).
+    # Pure word boundaries (\w): sentence punctuation ("GitHub.", "Matplotlib.")
+    # must still match, while in-word hits ("git" inside "GitHub", "aws" inside
+    # "awsome") stay blocked.
+    for dict_key, canonical in _CANONICAL_SKILL_TAGS.items():
+        if len(dict_key) < _MIN_DICT_SCAN_KEY_LEN:
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(dict_key)}(?!\w)", re.IGNORECASE)
+        if pattern.search(source_text):
+            add(_capitalize_skill(canonical))
+
+    # Pass 2 — AI candidates, verified against the source (zero hallucination).
+    dropped: List[str] = []
+    if isinstance(ai_candidates, list):
+        for candidate in ai_candidates:
+            for fragment in _split_skill_fragments(candidate):
+                tag = _capitalize_skill(fragment)
+                if fragment.lower() in haystack:
+                    add(tag)
+                else:
+                    dropped.append(tag)
+    if dropped:
+        warnings.append(
+            "Dropped AI-suggested skills not explicitly present in the source "
+            "material: " + ", ".join(dropped[:8]) + ("…" if len(dropped) > 8 else "")
+            + " (zero-hallucination rule)."
+        )
+
+    # Filter skills the user already owns (vault categories + project stacks).
+    owned = set()
+    for skill in existing_skills or []:
+        cleaned = str(skill or "").strip()
+        if cleaned:
+            owned.add(cleaned.lower())
+            owned.add(_capitalize_skill(cleaned).lower())
+    filtered = [tag for tag in suggested if tag.lower() not in owned]
+    hidden = len(suggested) - len(filtered)
+    if hidden:
+        warnings.append(
+            f"{hidden} extracted skill(s) are already in your vault/project stack "
+            "and were not re-suggested."
+        )
+    return filtered
+
+
+def generate_project_ingest(request: ProjectIngestRequest) -> ProjectIngestResponse:
+    """Garud-powered smart project ingestion (Subphase 2C).
+
+    Mirrors the step6 house pattern end to end: the same NVIDIA NIM client
+    factory, model resolution (primary + one automatic fallback retry),
+    temperature-0.2 JSON-object response format and JSON extraction (mapped to
+    503/502 by the route). Deterministic guardrails run AFTER the model:
+    fabricated bullet metrics are flagged, unverifiable AI skill candidates are
+    dropped, canonical casing is enforced and existing skills are deduped — so
+    the response is always a reviewable suggestion set, never an auto-apply.
+    """
+    project_type = (
+        request.projectType
+        if request.projectType in ("technical", "non_technical")
+        else "technical"
+    )
+    raw_text = (request.rawText or "").strip()
+    proof_url = (request.proofUrl or "").strip()[:PROOF_URL_MAX_CHARS]
+    warnings: List[str] = []
+
+    if project_type == "technical" and not raw_text:
+        raise ValueError("rawText (README.md content) is required for technical projects.")
+    if not raw_text and not proof_url:
+        raise ValueError("Provide rawText (README.md / notes) or a proof URL — nothing to analyze.")
+
+    # --- Assemble the source material (the ONLY facts the model may use) ---
+    context_parts: List[str] = []
+    if raw_text:
+        context_parts.append(raw_text[:INGEST_SOURCE_MAX_CHARS])
+    if proof_url:
+        if raw_text:
+            context_parts.append(f"[Proof URL provided by the user: {proof_url}]")
+        else:
+            metadata = _fetch_proof_metadata(proof_url, warnings)
+            if metadata:
+                context_parts.append(f"[Proof URL metadata for {proof_url}]\n{metadata}")
+            else:
+                # Graceful fallback — no readable metadata (private/blocked link,
+                # login wall, or a Drive page without parseable title/description).
+                # The caller owns this warning so it fires even when the fetch
+                # itself did not raise (e.g. an empty 200 response).
+                context_parts.append(
+                    f"[Proof URL provided by the user: {proof_url}] (content unavailable)"
+                )
+                warnings.append(
+                    "Proof URL content was unavailable (private/blocked or no readable "
+                    "metadata) — Garud analyzed the link context only; add notes for "
+                    "better results."
+                )
+    source_text = "\n\n".join(context_parts)
+
+    # --- Garud generation (house NIM pattern: primary model → fallback retry) ---
+    client = _create_nim_client()
+    model = _resume_model_name()
+    fallback_model = _fallback_model_name()
+    messages = [
+        {"role": "system", "content": INGEST_SYSTEM_PROMPT},
+        {"role": "user", "content": _build_ingest_user_prompt(request, source_text)},
+    ]
+    try:
+        completion = client.chat.completions.create(**_nim_create_kwargs(model, messages))
+    except Exception as exc:
+        # Upstream error on the primary model -> retry once on the fallback model.
+        if fallback_model and fallback_model != model:
+            try:
+                completion = client.chat.completions.create(
+                    **_nim_create_kwargs(fallback_model, messages)
+                )
+            except Exception as fallback_exc:
+                raise ResumeGeneratorUpstreamError(
+                    f"NVIDIA NIM request failed for model '{model}': {exc}. "
+                    f"Fallback model '{fallback_model}' also failed: {fallback_exc}"
+                ) from fallback_exc
+        else:
+            raise ResumeGeneratorUpstreamError(
+                f"NVIDIA NIM request failed for model '{model}': {exc}"
+            ) from exc
+
+    choices = getattr(completion, "choices", None) or []
+    content = ""
+    if choices:
+        content = getattr(getattr(choices[0], "message", None), "content", "") or ""
+    raw = _extract_json_object(content)
+
+    bullets = _clean_bullets(raw.get("bullets"), warnings)
+    _verify_bullets_against_source(bullets, source_text, warnings)
+    suggested_skills = _extract_verified_skills(
+        source_text,
+        raw.get("candidate_skills"),
+        [str(skill) for skill in (request.existingSkills or [])],
+        warnings,
+    )
+    return ProjectIngestResponse(
+        bullets=bullets,
+        suggestedSkills=suggested_skills,
+        warnings=warnings,
+    )

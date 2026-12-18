@@ -11,6 +11,12 @@ schema:
                         endDate, jobcity, jobdescription, isCurrent }]
   projects         → [{ vault_id, projecttitle, startDate, endDate,
                         projectdescription, skillstack, isCurrent }]
+                     + Subphase 2C optional extensions (additive and fully
+                       backward-compatible — legacy entries simply receive the
+                       defaults): projectType ("technical" default |
+                       "non_technical"), proofUrl (http(s) proof-of-work link)
+                       and sourceNotes (raw README/notes text fed to the
+                       /api/vault/projects/ingest Garud analysis).
   technicalSkills  → [{ vault_id, category, skillList }]
   responsibilities → [{ vault_id, position, startDate, organisation, endDate,
                         posdescription, isCurrent }]
@@ -94,6 +100,12 @@ COMPLETION_WEIGHTS: Dict[str, int] = {
 PERSONAL_FIELD_COUNT = len(PERSONAL_DETAILS_KEYS)
 ARRAY_FULL_MARK_COUNT = 3
 
+# Subphase 2C — optional project-entry extensions (clamps for the two text
+# fields; projectType is coerced to the "technical"/"non_technical" pair).
+PROJECT_TYPE_VALUES = ("technical", "non_technical")
+PROOF_URL_MAX_LEN = 300
+SOURCE_NOTES_MAX_LEN = 8000
+
 
 def _clean_text(value: Any, max_len: int = 1000) -> str:
     """Coerce any value to a stripped string (never None, length-clamped)."""
@@ -121,6 +133,31 @@ def _ensure_vault_id(item: Dict[str, Any]) -> str:
         except (ValueError, TypeError):
             pass
     return str(uuid.uuid4())
+
+
+def _apply_project_extensions(projects: List[Dict[str, Any]], raw_projects: Any) -> None:
+    """Subphase 2C — merge the optional project extensions in place.
+
+    ``clean_items("projects")`` never drops entries, so the 1:1 zip with the
+    raw list is guaranteed to align. ``projectType`` is coerced to
+    "technical"/"non_technical" (anything unrecognized defaults to
+    "technical"); ``proofUrl``/``sourceNotes`` are trimmed strings. Legacy
+    entries without the fields simply receive the defaults — the stored shape
+    stays 100% backward-compatible with existing create_resume consumers
+    (the step6 draft schema is untouched).
+    """
+    if not isinstance(raw_projects, list):
+        for item in projects:
+            item.setdefault("projectType", "technical")
+            item.setdefault("proofUrl", "")
+            item.setdefault("sourceNotes", "")
+        return
+    for item, source in zip(projects, raw_projects):
+        source = source if isinstance(source, dict) else {}
+        raw_type = str(source.get("projectType") or "").strip().lower()
+        item["projectType"] = "non_technical" if raw_type == "non_technical" else "technical"
+        item["proofUrl"] = _clean_text(source.get("proofUrl", ""), PROOF_URL_MAX_LEN)
+        item["sourceNotes"] = _clean_text(source.get("sourceNotes", ""), SOURCE_NOTES_MAX_LEN)
 
 
 def sanitize_vault_payload(raw: Any) -> Dict[str, Any]:
@@ -177,11 +214,13 @@ def sanitize_vault_payload(raw: Any) -> Dict[str, Any]:
                 entry["vault_id"] = _ensure_vault_id(item)
                 technical_skills.append(entry)
 
+    projects = clean_items("projects")
+    _apply_project_extensions(projects, raw.get("projects"))
     return {
         "personalDetails": personal_details,
         "education": clean_items("education"),
         "experiences": clean_items("experiences"),
-        "projects": clean_items("projects"),
+        "projects": projects,
         "technicalSkills": technical_skills,
         "responsibilities": clean_items("responsibilities"),
         "achievements": clean_items("achievements"),
