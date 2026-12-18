@@ -49,6 +49,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import date
 from typing import Any, Dict, List, Tuple
 
 try:  # Load .env automatically when python-dotenv is installed.
@@ -282,6 +283,45 @@ def _normalize_date(value: Any, is_current: bool = False) -> str:
     return ""
 
 
+def _today_iso() -> str:
+    """Local ISO date string (``YYYY-MM-DD``) used for Garud default dates."""
+    return date.today().isoformat()
+
+
+def _normalize_start_date_with_default(value: Any) -> str:
+    """Normalize a START date, auto-filling a default for null/empty values.
+
+    Garud default-date rule: when the model returns a null/empty start (or
+    single) date, the current date is auto-filled. Invalid NON-EMPTY values
+    still blank out to ``""`` so the user can correct them manually.
+    """
+    normalized = _normalize_date(value)
+    if normalized:
+        return normalized
+    if _as_str(value):
+        # A non-empty but invalid/unparseable date — leave it blank for manual
+        # correction instead of silently substituting today's date.
+        return ""
+    return _today_iso()
+
+
+def _normalize_end_date_with_default(value: Any, is_current: bool) -> str:
+    """Normalize an END date with the Garud default-date rule.
+
+    Null/empty end dates become ``"Present"`` when the entry is marked
+    current, otherwise the current date. Invalid NON-EMPTY values still blank
+    out to ``""`` for manual correction.
+    """
+    normalized = _normalize_date(value, is_current)
+    if normalized:
+        # Covers real dates, explicit present-words AND empty+is_current
+        # (which _normalize_date already resolves to "Present").
+        return normalized
+    if _as_str(value):
+        return ""
+    return "Present" if is_current else _today_iso()
+
+
 def _format_bullets(value: Any, max_len: int) -> str:
     """Normalize a description to ``"\\n– "``-separated bullets, clamped to ``max_len``."""
     text = _as_str(value)
@@ -325,8 +365,47 @@ def _clean_skill_text(value: Any) -> str:
     return text
 
 
+def _capitalize_skill(text: str) -> str:
+    """Uppercase the first letter while preserving internal camelCase/acronyms.
+
+    ``"fastAPI"`` -> ``"FastAPI"``, ``"python"`` -> ``"Python"`` — every skill
+    tag on the CV always starts with an uppercase first letter.
+    """
+    return text[:1].upper() + text[1:] if text else text
+
+
+def _split_skill_fragments(value: Any) -> List[str]:
+    """Split a raw skill string into valid candidate tag fragments.
+
+    Invalid/compound tags (disallowed separators like ``,``/``;``/``&``, or
+    over-long compound strings) are split on every disallowed character; over-
+    long fragments are further compressed on whitespace. Fragments that still
+    cannot match the frontend tag validation regex are dropped.
+    """
+    fragments: List[str] = []
+    for piece in _SKILL_BAD_CHARS_RE.split(_as_str(value)):
+        piece = piece.strip()
+        if not piece:
+            continue
+        if len(piece) <= SKILL_TEXT_MAX_LEN:
+            fragments.append(piece)
+            continue
+        # Compound over-long fragment — compress by splitting on whitespace.
+        for word in piece.split():
+            word = word.strip()
+            if word and len(word) <= SKILL_TEXT_MAX_LEN:
+                fragments.append(word)
+    return fragments
+
+
 def _sanitize_skillstack(value: Any, warnings: List[str]) -> List[str]:
-    """Cap a project ``skillstack`` at 5 valid tags of <= 25 chars each."""
+    """Cap a project ``skillstack`` at 5 valid tags of <= 25 chars each.
+
+    Existing invalid/compound tags are split into valid smaller tags matching
+    the frontend regex, every tag is capitalized (first letter uppercase,
+    internal camelCase/acronyms preserved) and the result is deduplicated
+    case-insensitively.
+    """
     raw_items = value if isinstance(value, list) else ([value] if value else [])
     if len(raw_items) > SKILLSTACK_MAX_ITEMS:
         warnings.append(
@@ -334,12 +413,18 @@ def _sanitize_skillstack(value: Any, warnings: List[str]) -> List[str]:
             f"{SKILLSTACK_MAX_ITEMS} per the frontend schema."
         )
     items: List[str] = []
+    seen: set = set()
     for raw in raw_items:
         if len(items) >= SKILLSTACK_MAX_ITEMS:
             break
-        tag = _clean_skill_text(raw)
-        if tag and tag not in items:
-            items.append(tag)
+        for fragment in _split_skill_fragments(raw):
+            if len(items) >= SKILLSTACK_MAX_ITEMS:
+                break
+            tag = _capitalize_skill(fragment)
+            key = tag.lower()
+            if key not in seen:
+                seen.add(key)
+                items.append(tag)
     return items
 
 
@@ -474,8 +559,8 @@ def _sanitize_education(raw: Any) -> List[Dict[str, Any]]:
         out.append(
             {
                 "organisation": _clamp(_as_str(item.get("organisation")), 100),
-                "startDate": _normalize_date(item.get("startDate"), is_current),
-                "endDate": _normalize_date(item.get("endDate"), is_current),
+                "startDate": _normalize_start_date_with_default(item.get("startDate")),
+                "endDate": _normalize_end_date_with_default(item.get("endDate"), is_current),
                 "degree": _clamp(_as_str(item.get("degree")), 60),
                 "studyboard": _clamp(_as_str(item.get("studyboard")), 60),
                 "cgpa": _sanitize_cgpa(item.get("cgpa")),
@@ -494,10 +579,10 @@ def _sanitize_experiences(raw: Any) -> List[Dict[str, Any]]:
         out.append(
             {
                 "jobtitle": _clamp(_as_str(item.get("jobtitle")), 100),
-                "startDate": _normalize_date(item.get("startDate"), is_current),
+                "startDate": _normalize_start_date_with_default(item.get("startDate")),
                 "jobstate": _clamp(_as_str(item.get("jobstate")), 56),
                 "employer": _clamp(_as_str(item.get("employer")), 100),
-                "endDate": _normalize_date(item.get("endDate"), is_current),
+                "endDate": _normalize_end_date_with_default(item.get("endDate"), is_current),
                 "jobcity": _clamp(_as_str(item.get("jobcity")), 58),
                 "jobdescription": _format_bullets(item.get("jobdescription"), 1000),
                 "isCurrent": is_current,
@@ -514,8 +599,8 @@ def _sanitize_projects(raw: Any, warnings: List[str]) -> List[Dict[str, Any]]:
         out.append(
             {
                 "projecttitle": _clamp(_as_str(item.get("projecttitle")), 100),
-                "startDate": _normalize_date(item.get("startDate"), is_current),
-                "endDate": _normalize_date(item.get("endDate"), is_current),
+                "startDate": _normalize_start_date_with_default(item.get("startDate")),
+                "endDate": _normalize_end_date_with_default(item.get("endDate"), is_current),
                 "projectdescription": _format_bullets(item.get("projectdescription"), 500),
                 "skillstack": _sanitize_skillstack(item.get("skillstack"), warnings),
                 "isCurrent": is_current,
@@ -525,17 +610,27 @@ def _sanitize_projects(raw: Any, warnings: List[str]) -> List[Dict[str, Any]]:
 
 
 def _sanitize_technical_skills(raw: Any, warnings: List[str]) -> List[Dict[str, Any]]:
-    """Normalize ``technicalskills``; drop categories with an empty ``skillList``."""
+    """Normalize ``technicalskills``; drop categories with an empty ``skillList``.
+
+    Every skill tag is sanitized against the frontend tag validation regex
+    (invalid/compound tags are split into valid smaller tags), capitalized
+    (first letter uppercase, internal camelCase/acronyms preserved) and
+    deduplicated case-insensitively.
+    """
     out: List[Dict[str, Any]] = []
     for item in _as_list_of_dicts(raw):
         category = _clamp(_as_str(item.get("category")), 100)
         raw_list = item.get("skillList")
         raw_items = raw_list if isinstance(raw_list, list) else ([raw_list] if raw_list else [])
         skills: List[str] = []
+        seen: set = set()
         for entry in raw_items:
-            tag = _clean_skill_text(entry)
-            if tag and tag not in skills:
-                skills.append(tag)
+            for fragment in _split_skill_fragments(entry):
+                tag = _capitalize_skill(fragment)
+                key = tag.lower()
+                if key not in seen:
+                    seen.add(key)
+                    skills.append(tag)
         if not skills:
             # The frontend renders skillList.length, so empty lists must be dropped.
             warnings.append(
@@ -555,9 +650,9 @@ def _sanitize_responsibilities(raw: Any) -> List[Dict[str, Any]]:
         out.append(
             {
                 "position": _clamp(_as_str(item.get("position")), 100),
-                "startDate": _normalize_date(item.get("startDate"), is_current),
+                "startDate": _normalize_start_date_with_default(item.get("startDate")),
                 "organisation": _clamp(_as_str(item.get("organisation")), 100),
-                "endDate": _normalize_date(item.get("endDate"), is_current),
+                "endDate": _normalize_end_date_with_default(item.get("endDate"), is_current),
                 "posdescription": _format_bullets(item.get("posdescription"), 1000),
                 "isCurrent": is_current,
             }
@@ -590,7 +685,17 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
       ``""``; an empty end date of a current entry becomes ``"Present"``);
     - ``jobdescription``/``posdescription`` bullets are ``"\\n– "``-separated and
       clamped to 1000 chars, ``projectdescription`` to 500, ``achdesc`` to 300;
-    - every project ``skillstack`` is capped at 5 valid tags of <= 25 chars each;
+    - Garud default-date rule: a null/empty start (or single) date is
+      auto-filled with the current date; a null/empty end date becomes
+      ``"Present"`` when the entry is marked current, otherwise the current
+      date (invalid NON-EMPTY values still blank out for manual correction);
+    - every project ``skillstack`` is capped at 5 valid tags of <= 25 chars
+      each, and every ``skillstack``/``skillList`` tag is sanitized against
+      the frontend tag validation regex — invalid/compound tags (disallowed
+      separators, over-long compound strings) are split into valid smaller
+      tags, capitalized (first letter uppercase, internal camelCase/acronyms
+      preserved, e.g. ``fastAPI`` -> ``FastAPI``) and deduplicated
+      case-insensitively;
     - ``technicalskills`` entries with an empty ``skillList`` are dropped so the
       frontend ``PagePreview`` never crashes on ``.length``;
     - legacy ``"Suggested Skills [VERIFY]"`` categories are stripped out of
@@ -747,6 +852,11 @@ def _build_system_prompt(mode: str) -> str:
             "for fact verification — never as a source that replaces current-draft progress.\n"
             "- Do not add skills to technicalskills that are not already present in the "
             "current draft unless the refinement instruction explicitly asks for them.\n"
+            "- MANUAL-ONLY RULE (STRICT): NEVER add, create or auto-insert skills from the "
+            "MISSING SKILLS / missing keywords list — not even when the refinement instruction "
+            "asks you to. Missing keywords and skills must be added by the USER manually (or "
+            "explicitly accepted from the review staging pool); your job is to leave technicalskills "
+            "exactly as the current draft has it unless the user already added the skill themselves.\n"
             f"- Tag a bullet with {VERIFY_TAG} only when it implies a genuinely inferred claim "
             "supported by neither the current draft nor the resume text.\n"
             "- Respond with ONLY the JSON object. No markdown fences, no commentary."
@@ -1040,6 +1150,53 @@ def _enforce_monotonic_skill_preservation(
     return new_draft
 
 
+def _block_missing_skill_autoinsert(
+    new_draft: Dict[str, Any],
+    old_draft: Any,
+    missing_skills: List[str],
+) -> Dict[str, Any]:
+    """Manual-only guardrail: the AI may never auto-insert missing-keyword skills.
+
+    On refinement turns, any skill the model ADDS to ``technicalskills`` that
+    is NOT already present in ``current_draft`` and that matches the request's
+    ``missing_skills`` / missing keywords list is stripped (empty categories
+    dropped). Missing keywords and skills must be added by the USER manually
+    (or explicitly accepted from the staging pool) — Garud never creates,
+    modifies or auto-inserts them.
+    """
+    missing_keys = {
+        _clean_skill_text(skill).lower() for skill in missing_skills or [] if _clean_skill_text(skill)
+    }
+    if not missing_keys or not isinstance(old_draft, dict):
+        return new_draft
+
+    old_tech = old_draft.get("technicalskills")
+    old_keys = {
+        _clean_skill_text(skill).lower()
+        for category in (old_tech if isinstance(old_tech, list) else [])
+        if isinstance(category, dict)
+        for skill in (
+            category.get("skillList")
+            if isinstance(category.get("skillList"), list)
+            else []
+        )
+        if _as_str(skill)
+    }
+
+    kept: List[Dict[str, Any]] = []
+    for category in new_draft["technicalskills"]:
+        skills = [
+            skill
+            for skill in category["skillList"]
+            if skill.strip().lower() not in missing_keys
+            or skill.strip().lower() in old_keys
+        ]
+        if skills:
+            kept.append({"category": category["category"], "skillList": skills})
+    new_draft["technicalskills"] = kept
+    return new_draft
+
+
 def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
     """Generate or iteratively refine a source-grounded resume draft via NVIDIA NIM.
 
@@ -1103,8 +1260,11 @@ def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
             draft, suggested_groups, request.missing_skills
         )
     else:
-        # Iteration 2+: current_draft is the strict canonical base — re-inject
-        # any skill the model dropped so refinements evolve monotonically.
+        # Manual-only guardrail: strip any missing-keyword skill the model
+        # tried to auto-insert (only skills already present in current_draft
+        # may survive), then re-inject any skill the model dropped so
+        # refinements evolve monotonically.
+        _block_missing_skill_autoinsert(draft, request.current_draft, request.missing_skills)
         _enforce_monotonic_skill_preservation(request.current_draft, draft)
 
     return ResumeDraftResponse(

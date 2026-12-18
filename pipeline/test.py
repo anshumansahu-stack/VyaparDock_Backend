@@ -573,3 +573,154 @@ def test_step9_progressive_staging() -> None:
 
 
 test_step9_progressive_staging()
+
+
+## Step 10: Tag sanitizer, capitalization, Garud default dates, "Present"
+## semantics & the manual-only missing-keyword guardrail
+def test_step10_tag_sanitizer_dates_and_guardrail() -> None:
+    import re
+    from datetime import date as _date
+
+    # --- 1. Invalid/compound tags split into valid smaller tags, deduped & capitalized.
+    raw = {
+        "projects": [
+            {
+                "projecttitle": "Portfolio Site",
+                "skillstack": ["python, java", "fastAPI", "FASTAPI", "react&redux"],
+            },
+            {
+                "projecttitle": "BI Dashboard",
+                "skillstack": ["power bi;;tableau", "excel"],
+            },
+        ],
+        "technicalskills": [
+            {"category": "Languages", "skillList": ["python", "fastAPI", "Python"]},
+        ],
+    }
+    draft, _warnings, _groups = sanitize_resume_draft(raw)
+
+    stack_a = draft["projects"][0]["skillstack"]
+    assert stack_a == ["Python", "Java", "FastAPI", "React", "Redux"], (
+        f"Step 10 failed: tag splitting/capitalization: {stack_a}"
+    )
+    stack_b = draft["projects"][1]["skillstack"]
+    # Per the spec formula tag[0].toUpperCase() + tag.slice(1), only the FIRST
+    # letter is uppercased — "power bi" has no internal capitals to preserve.
+    assert stack_b == ["Power bi", "Tableau", "Excel"], (
+        f"Step 10 failed: disallowed-separator splitting: {stack_b}"
+    )
+    langs = draft["technicalskills"][0]["skillList"]
+    assert langs == ["Python", "FastAPI"], (
+        f"Step 10 failed: skillList dedupe/capitalization: {langs}"
+    )
+
+    # Every CV tag must match the frontend tag validation rule (<= 25 chars,
+    # letters/digits/space/#/+/./-) and start with an uppercase first letter.
+    tag_re = re.compile(r"^[\w\s+#./-]+$")
+    for tag in stack_a + stack_b + langs:
+        assert len(tag) <= 25 and tag_re.match(tag), f"Step 10 failed: invalid tag {tag!r}"
+        assert tag[0].isupper(), f"Step 10 failed: tag not capitalized: {tag!r}"
+
+    # --- 2. Garud default dates: null/empty start -> today; null/empty end ->
+    #         "Present" when marked current, otherwise today.
+    dated = sanitize_resume_draft(
+        {
+            "education": [
+                {
+                    "organisation": "MIT",
+                    "degree": "B.Tech",
+                    "startDate": None,
+                    "endDate": None,
+                    "isCurrent": True,
+                },
+            ],
+            "experiences": [
+                {
+                    "jobtitle": "Intern",
+                    "employer": "Acme",
+                    "startDate": "",
+                    "endDate": "",
+                    "isCurrent": False,
+                },
+            ],
+            "responsibilities": [
+                {
+                    "position": "Lead",
+                    "startDate": "not-a-date",
+                    "endDate": "also-bad",
+                    "isCurrent": False,
+                },
+            ],
+        }
+    )[0]
+    today = _date.today().isoformat()
+    assert dated["education"][0]["startDate"] == today, (
+        "Step 10 failed: null start date not defaulted to today"
+    )
+    assert dated["education"][0]["endDate"] == "Present", (
+        "Step 10 failed: current entry end date not 'Present'"
+    )
+    assert dated["experiences"][0]["startDate"] == today, (
+        "Step 10 failed: empty start date not defaulted"
+    )
+    assert dated["experiences"][0]["endDate"] == today, (
+        "Step 10 failed: empty non-current end date not defaulted"
+    )
+    # Invalid NON-EMPTY dates still blank out for manual correction — they are
+    # never silently replaced with today's date.
+    assert dated["responsibilities"][0]["startDate"] == "", (
+        "Step 10 failed: invalid start date should blank out"
+    )
+    assert dated["responsibilities"][0]["endDate"] == "", (
+        "Step 10 failed: invalid end date should blank out"
+    )
+
+    # --- 3. "Present" semantics: present-words bypass the end-date comparison
+    #         check and an empty current end date resolves to "Present".
+    assert step6._normalize_date("till date") == "Present", "Step 10 failed: present-word not preserved"
+    assert step6._normalize_date("ONGOING") == "Present", "Step 10 failed: present-word not preserved"
+    assert step6._normalize_end_date_with_default(None, True) == "Present", (
+        "Step 10 failed: empty current end date not 'Present'"
+    )
+
+    # --- 4. Manual-only guardrail: on refinement the model may NOT auto-insert
+    #         missing-keyword skills into technicalskills.
+    client = MagicMock()
+    client.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "technicalskills": [
+                    {"category": "Data & BI Tools", "skillList": ["Power BI", "Python"]},
+                ],
+            }
+        )
+    )
+    current_draft = {
+        "technicalskills": [{"category": "Languages", "skillList": ["Python"]}]
+    }
+    guard_request = ResumeDraftRequest(
+        job_description=JD_TEXT,
+        current_draft=current_draft,
+        refinement_instruction="Integrate missing JD keywords",
+        missing_skills=["power bi", "tableau"],
+    )
+    with patch.object(step6, "_create_nim_client", return_value=client):
+        guarded = step6.generate_resume_draft(guard_request)
+    guarded_skills = {s for cat in guarded.draft["technicalskills"] for s in cat["skillList"]}
+    assert "power bi" not in {s.lower() for s in guarded_skills}, (
+        "Step 10 failed: AI auto-inserted a missing-keyword skill onto the CV"
+    )
+    assert "Python" in guarded_skills, "Step 10 failed: existing skill lost during guard"
+    # The refinement system prompt must carry the manual-only rule.
+    assert "MANUAL-ONLY RULE" in client.chat.completions.create.call_args.kwargs["messages"][0]["content"], (
+        "Step 10 failed: refinement prompt lacks the manual-only guardrail rule"
+    )
+
+    print("\n===== STEP 10: TAG SANITIZER, DEFAULT DATES & MANUAL-ONLY GUARDRAIL PASSED =====")
+    print(f"split skillstacks: {stack_a} / {stack_b}")
+    print(f"capitalized skillList: {langs}")
+    print(f"default dates: start={today}, current end='Present'")
+    print(f"guarded CV skills after blocked auto-insert: {sorted(guarded_skills)}")
+
+
+test_step10_tag_sanitizer_dates_and_guardrail()
