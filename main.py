@@ -11,9 +11,29 @@ analysis to the standalone pipeline modules. It is served under three paths:
 It also serves ``POST /generate-resume-draft`` (plus the ``/api/``-prefixed alias),
 the source-grounded AI resume draft & iterative refinement endpoint powered by
 NVIDIA NIM — see ``pipeline/step6_resumeGenerator.py``.
+
+Subphase 2B adds the Google-OAuth auth surface (``/api/auth/google``,
+``/api/auth/me``, ``/api/auth/logout``) and the MongoDB-backed Master Profile
+Vault (``GET/PUT /api/vault``) — see ``auth_routes.py``, ``vault_routes.py``,
+``auth_session.py``, ``vault_store.py`` and ``database.py``.
 """
 
 from __future__ import annotations
+
+# --- Subphase 2B hotfix: .env loading order ---------------------------------
+# Load VyaparDock_Backend/.env with an EXPLICIT path anchored to THIS file, at
+# the very top of main.py — before any router/pipeline import or module-level
+# os.getenv read below — so GOOGLE_CLIENT_ID, JWT_SECRET_KEY, MONGODB_URI,
+# MONGODB_DB_NAME (plus the CORS ALLOWED_ORIGINS / FRONTEND_ORIGIN vars read
+# at module level and step6's NVIDIA config) are always populated regardless
+# of the process CWD (e.g. `uvicorn main:app` started without --env-file).
+# python-dotenv never overrides variables already present in the real process
+# environment, so real env vars / CI secrets always win.
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 import os
 import re
@@ -40,6 +60,12 @@ from pipeline.step6_resumeGenerator import (
 )
 from pipeline.step3_scorer import APPROVED_SKILLS, compute_score, scale_score
 from pipeline.step2_textCleaner import clean_text
+
+from contextlib import asynccontextmanager
+
+from auth_routes import router as auth_router
+from database import close_database, ensure_indexes
+from vault_routes import router as vault_router
 
 _MAX_PDF_BYTES = 5 * 1024 * 1024
 _ALLOWED_PDF_CONTENT_TYPES = frozenset(
@@ -73,10 +99,29 @@ def _guess_job_title(cleaned_jd: str) -> str:
     return "Data Analyst"
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Subphase 2B — boot the MongoDB index bootstrap (a no-op without
+    MONGODB_URI) and close the motor client on shutdown. A misconfigured or
+    unreachable Mongo logs a warning and boots anyway: every non-auth
+    endpoint keeps working and the auth/vault routes answer 503."""
+    try:
+        indexes_ready = await ensure_indexes()
+        if indexes_ready:
+            print("[database] MongoDB connected — users/master_vault indexes ensured.")
+        else:
+            print("[database] MONGODB_URI not set — auth/vault endpoints will answer 503.")
+    except Exception as exc:
+        print(f"[database] MongoDB index bootstrap skipped: {exc}")
+    yield
+    await close_database()
+
+
 app = FastAPI(  # creation of the application.
     title="Karmanometer API",
     description="Resume-to-Job-Description matching and keyword gap analysis API.",
-    version="1.1.0",
+    version="1.2.0",
+    lifespan=lifespan,
 )
 
 _allowed_origins = [
@@ -106,6 +151,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )  # Wraps every response with headers that tell the browser which sites may call this API.
+
+# Subphase 2B — Google OAuth auth surface + MongoDB Master Profile Vault.
+app.include_router(auth_router)
+app.include_router(vault_router)
 
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])

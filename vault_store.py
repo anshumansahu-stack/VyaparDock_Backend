@@ -1,0 +1,253 @@
+"""Master Profile Vault — canonical sanitize + completion rules (Subphase 2B).
+
+The vault is the user's persistent master-CV document (exactly one per
+``user_id``). Its shape is bound 1:1 to the frontend ``create_resume`` JSON
+schema:
+
+  personalDetails  → the exact 13 scalar keys (``PERSONAL_DETAILS_KEYS``)
+  education        → [{ vault_id, organisation, startDate, endDate, degree,
+                        studyboard, cgpa, isCurrent, edudescription }]
+  experiences      → [{ vault_id, jobtitle, startDate, jobstate, employer,
+                        endDate, jobcity, jobdescription, isCurrent }]
+  projects         → [{ vault_id, projecttitle, startDate, endDate,
+                        projectdescription, skillstack, isCurrent }]
+  technicalSkills  → [{ vault_id, category, skillList }]
+  responsibilities → [{ vault_id, position, startDate, organisation, endDate,
+                        posdescription, isCurrent }]
+  achievements     → [{ vault_id, achtitle, achdesc }]
+
+Sanitization policy (deliberate split):
+  • SKILL TAGS (``technicalSkills.skillList`` and ``projects.skillstack``) go
+    through the EXISTING canonical pipeline in ``pipeline/step6_resumeGenerator.py``
+    (``_sanitize_technical_skills`` / ``_sanitize_skillstack`` — fragment
+    splitting, canonicalTags.json casing like mysql → MySQL, case-insensitive
+    dedupe and the length caps). Byte-identical rules to the builder and the
+    AI draft sanitizer — the canonical skill rules are never re-invented.
+  • Dates / descriptions are stored AS ENTERED (stripped strings only). The
+    builder's Garud default-date rule (empty start → today) is intentionally
+    NOT applied here: a vault must never fabricate dates the user didn't type.
+  • Every item carries a stable ``vault_id`` UUID — incoming values
+    round-trip unchanged so the frontend can key lists across saves; unknown
+    / malformed values are replaced with a fresh UUID.
+  • Unknown keys are dropped (the personalDetails 13-key schema is strict).
+
+Completion model (weighted, sums to 100):
+  personalDetails 25 (filled keys / 13) · education 15 · experiences 15 ·
+  projects 10 · technicalSkills 20 · responsibilities 10 · achievements 5 —
+  each array section scores ``min(entries, 3) / 3`` (3+ entries = full marks).
+  Ring bands: red < 40 · amber 40–79 · green >= 80.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+from fastapi import HTTPException
+
+from auth_session import (
+    PERSONAL_DETAILS_KEYS,
+    extract_personal_details_from_google,
+)
+from database import get_database
+from pipeline.step6_resumeGenerator import (
+    # The existing canonical skill-tag pipeline — reused verbatim (private by
+    # convention, but importing them is the ONLY way to guarantee byte-identical
+    # casing/splitting rules with the builder + AI draft sanitizer).
+    _sanitize_skillstack,
+    _sanitize_technical_skills,
+)
+
+# Per-section item keys — the exact create_resume schema (step6
+# RESUME_DRAFT_JSON_SCHEMA). vault_id is appended to every item.
+_SECTION_ITEM_KEYS: Dict[str, tuple[str, ...]] = {
+    "education": (
+        "organisation", "startDate", "endDate", "degree",
+        "studyboard", "cgpa", "isCurrent", "edudescription",
+    ),
+    "experiences": (
+        "jobtitle", "startDate", "jobstate", "employer",
+        "endDate", "jobcity", "jobdescription", "isCurrent",
+    ),
+    "projects": (
+        "projecttitle", "startDate", "endDate",
+        "projectdescription", "skillstack", "isCurrent",
+    ),
+    "responsibilities": (
+        "position", "startDate", "organisation", "endDate",
+        "posdescription", "isCurrent",
+    ),
+    "achievements": ("achtitle", "achdesc"),
+}
+
+# Completion weighting (sums to 100) + array scoring rule.
+COMPLETION_WEIGHTS: Dict[str, int] = {
+    "personalDetails": 25,
+    "education": 15,
+    "experiences": 15,
+    "projects": 10,
+    "technicalSkills": 20,
+    "responsibilities": 10,
+    "achievements": 5,
+}
+PERSONAL_FIELD_COUNT = len(PERSONAL_DETAILS_KEYS)
+ARRAY_FULL_MARK_COUNT = 3
+
+
+def _clean_text(value: Any, max_len: int = 1000) -> str:
+    """Coerce any value to a stripped string (never None, length-clamped)."""
+    if value is None:
+        return ""
+    return str(value).strip()[:max_len]
+
+
+def _clean_bool(value: Any) -> bool:
+    """Coerce any value to a boolean (tolerant of 'true'/'1'/'yes' strings)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "present"}
+    return bool(value)
+
+
+def _ensure_vault_id(item: Dict[str, Any]) -> str:
+    """Keep a valid incoming vault_id UUID; mint a fresh one otherwise."""
+    existing = str(item.get("vault_id") or "").strip()
+    if existing:
+        try:
+            uuid.UUID(existing)
+            return existing
+        except (ValueError, TypeError):
+            pass
+    return str(uuid.uuid4())
+
+
+def sanitize_vault_payload(raw: Any) -> Dict[str, Any]:
+    """Normalize an inbound vault payload to the canonical master_vault shape.
+
+    Runs EVERY write path (first-login init + PUT /api/vault): strict
+    personalDetails schema, per-section item keys, canonical skill-tag
+    sanitization, stable vault_ids and zero None values.
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+
+    personal_raw = raw.get("personalDetails")
+    personal_raw = personal_raw if isinstance(personal_raw, dict) else {}
+    personal_details = {
+        key: _clean_text(personal_raw.get(key, "")) for key in PERSONAL_DETAILS_KEYS
+    }
+
+    def clean_items(section: str) -> List[Dict[str, Any]]:
+        items = raw.get(section)
+        if not isinstance(items, list):
+            return []
+        keys = _SECTION_ITEM_KEYS[section]
+        out: List[Dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cleaned: Dict[str, Any] = {}
+            for key in keys:
+                if key == "isCurrent":
+                    cleaned[key] = _clean_bool(item.get(key))
+                elif key == "skillstack":
+                    # Canonical skillstack pipeline (5-tag cap, ≤25-char tags,
+                    # fragment splitting, canonicalTags.json casing, dedupe).
+                    warnings: List[str] = []
+                    cleaned[key] = _sanitize_skillstack(item.get(key), warnings)
+                else:
+                    cleaned[key] = _clean_text(item.get(key))
+            cleaned["vault_id"] = _ensure_vault_id(item)
+            out.append(cleaned)
+        return out
+
+    # technicalSkills runs through the EXACT canonical sanitizer — one item at
+    # a time so the batch function's empty-skillList drop can never misalign
+    # vault_id assignment.
+    technical_skills: List[Dict[str, Any]] = []
+    skills_raw = raw.get("technicalSkills")
+    if isinstance(skills_raw, list):
+        for item in skills_raw:
+            if not isinstance(item, dict):
+                continue
+            warnings = []
+            for entry in _sanitize_technical_skills([item], warnings):
+                entry["vault_id"] = _ensure_vault_id(item)
+                technical_skills.append(entry)
+
+    return {
+        "personalDetails": personal_details,
+        "education": clean_items("education"),
+        "experiences": clean_items("experiences"),
+        "projects": clean_items("projects"),
+        "technicalSkills": technical_skills,
+        "responsibilities": clean_items("responsibilities"),
+        "achievements": clean_items("achievements"),
+    }
+
+
+def compute_completion(vault: Any) -> int:
+    """Weighted 0-100 vault completion percentage (see module docstring)."""
+    if not isinstance(vault, dict):
+        vault = {}
+    personal = vault.get("personalDetails")
+    personal = personal if isinstance(personal, dict) else {}
+    filled = sum(
+        1 for key in PERSONAL_DETAILS_KEYS if str(personal.get(key) or "").strip()
+    )
+    total = COMPLETION_WEIGHTS["personalDetails"] * (filled / PERSONAL_FIELD_COUNT)
+    for section, weight in COMPLETION_WEIGHTS.items():
+        if section == "personalDetails":
+            continue
+        entries = vault.get(section)
+        count = len(entries) if isinstance(entries, list) else 0
+        total += weight * (min(count, ARRAY_FULL_MARK_COUNT) / ARRAY_FULL_MARK_COUNT)
+    return int(round(total))
+
+
+def completion_band(percentage: int) -> str:
+    """Naukri-style ring band: red < 40 · amber 40–79 · green >= 80."""
+    if percentage >= 80:
+        return "green"
+    if percentage >= 40:
+        return "amber"
+    return "red"
+
+
+def build_first_login_vault(google_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """First-login master_vault baseline: personalDetails auto-extracted from
+    the verified Google payload, every other section empty."""
+    return sanitize_vault_payload(
+        {"personalDetails": extract_personal_details_from_google(google_payload)}
+    )
+
+
+def _require_database():
+    database = get_database()
+    if database is None:
+        raise HTTPException(
+            status_code=503,
+            detail="MongoDB is not configured (MONGODB_URI missing).",
+        )
+    return database
+
+
+async def fetch_vault_document(user_id: str) -> Dict[str, Any] | None:
+    """Return the stored master_vault document for a user (or None)."""
+    database = _require_database()
+    return await database.master_vault.find_one({"user_id": user_id}, {"_id": 0})
+
+
+async def save_vault_document(user_id: str, vault: Dict[str, Any]) -> Dict[str, Any]:
+    """Full-document replace (upsert) + refreshed timestamps; returns stored doc."""
+    database = _require_database()
+    document = {
+        **vault,
+        "user_id": user_id,
+        "updated_at": datetime.now(timezone.utc),
+    }
+    await database.master_vault.replace_one({"user_id": user_id}, document, upsert=True)
+    stored = await database.master_vault.find_one({"user_id": user_id}, {"_id": 0})
+    return stored or document

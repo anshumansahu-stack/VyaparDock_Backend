@@ -779,3 +779,321 @@ def test_step10_tag_sanitizer_dates_and_guardrail() -> None:
 
 
 test_step10_tag_sanitizer_dates_and_guardrail()
+
+
+def test_step11_google_auth_vault_and_completion():
+    """Subphase 2B — Google OAuth auth, Master Profile Vault CRUD and the
+    Naukri-style completion-ring model. Runs fully offline: the Google token
+    verification seam and the MongoDB layer are patched; no network, no server."""
+    import copy
+    import os
+    import uuid
+    from unittest.mock import AsyncMock
+
+    import auth_routes
+    import auth_session
+    import vault_store
+    from auth_session import (
+        PERSONAL_DETAILS_KEYS,
+        SESSION_COOKIE_NAME,
+        extract_personal_details_from_google,
+    )
+    from vault_store import (
+        build_first_login_vault,
+        compute_completion,
+        completion_band,
+        sanitize_vault_payload,
+    )
+
+    # Deterministic settings for this step (all are read AT CALL TIME).
+    os.environ["JWT_SECRET_KEY"] = "step11-test-secret"
+    os.environ["GOOGLE_CLIENT_ID"] = "step11-test-client-id.apps.googleusercontent.com"
+    os.environ.pop("MONGODB_URI", None)  # never touch a real Mongo
+
+    print("\n===== STEP 11: GOOGLE AUTH, MASTER VAULT & COMPLETION =====")
+
+    # --- 1. First-login personalDetails baseline from a MOCKED Google payload
+    google_payload = {
+        "sub": "google-sub-ada-123",
+        "email": "ada.lovelace@example.com",
+        "given_name": "Ada",
+        "family_name": "Lovelace",
+        "name": "Ada Lovelace",
+        "picture": "https://example.com/ada.png",
+    }
+    personal = extract_personal_details_from_google(google_payload)
+    assert tuple(personal.keys()) == tuple(PERSONAL_DETAILS_KEYS), (
+        "Step 11 failed: personalDetails keys != exact 13-key create_resume schema"
+    )
+    assert personal["firstname"] == "Ada", "Step 11 failed: given_name not mapped"
+    assert personal["lastname"] == "Lovelace", "Step 11 failed: family_name not mapped"
+    assert personal["email"] == "ada.lovelace@example.com", "Step 11 failed: email not mapped"
+    # Zero fabrication: fields Google does not assert stay blank.
+    assert all(personal[k] == "" for k in ("currRole", "phone", "city", "github")), (
+        "Step 11 failed: unasserted personalDetails fields not blank"
+    )
+    # Full-name split fallback when given/family claims are absent.
+    split = extract_personal_details_from_google(
+        {"sub": "x", "email": "g@hopper.org", "name": "Grace Brewster Hopper"}
+    )
+    assert split["firstname"] == "Grace" and split["lastname"] == "Brewster Hopper", (
+        "Step 11 failed: full-name split fallback broken"
+    )
+
+    # First-login vault baseline: personalDetails pre-seeded, sections empty.
+    first_vault = build_first_login_vault(google_payload)
+    assert first_vault["personalDetails"]["firstname"] == "Ada", (
+        "Step 11 failed: first-login vault not seeded from Google payload"
+    )
+    assert first_vault["education"] == [] and first_vault["technicalSkills"] == [], (
+        "Step 11 failed: first-login vault sections not empty"
+    )
+    assert compute_completion(first_vault) == round(25 * 3 / 13), (
+        "Step 11 failed: Google-baseline completion != 3/13 personal weight"
+    )
+    assert completion_band(compute_completion(first_vault)) == "red", (
+        "Step 11 failed: Google-baseline completion not in the red band"
+    )
+
+    # --- 2. Vault sanitize: strict schema, unlimited entries, canonical casing
+    raw_payload = {
+        "personalDetails": {
+            "firstname": "  Ada  ",
+            "email": "ada@example.com",
+            "bogusKey": "must be dropped",
+        },
+        "education": [{"organisation": f"Univ {i}", "degree": "B.Tech"} for i in range(5)],
+        "experiences": [{"jobtitle": f"Role {i}", "employer": "Acme"} for i in range(4)],
+        "projects": [
+            {"projecttitle": "Vault P", "skillstack": ["mysql", "power bi", "postgresql"]}
+        ],
+        "technicalSkills": [
+            {"category": "Languages", "skillList": ["mysql", "nodejs", "mysql", "github"]},
+            {"category": "Empty Category", "skillList": []},  # dropped (canonical rule)
+        ],
+        "responsibilities": [{"position": "Lead", "organisation": "OCI"}],
+        "achievements": [{"achtitle": "Winner", "achdesc": "Hackathon"}],
+    }
+    cleaned = sanitize_vault_payload(raw_payload)
+    # Strict personalDetails schema — unknown keys dropped, values trimmed.
+    assert set(cleaned["personalDetails"].keys()) == set(PERSONAL_DETAILS_KEYS), (
+        "Step 11 failed: sanitized personalDetails keys not strict"
+    )
+    assert cleaned["personalDetails"]["firstname"] == "Ada", (
+        "Step 11 failed: personalDetails value not trimmed"
+    )
+    # Unlimited entries preserved on every array section.
+    assert len(cleaned["education"]) == 5 and len(cleaned["experiences"]) == 4, (
+        "Step 11 failed: unlimited entries not preserved"
+    )
+    # Canonical skill casing through the EXISTING step6 pipeline (mysql → MySQL),
+    # case-insensitive dedupe and the empty-skillList drop rule intact.
+    assert cleaned["technicalSkills"][0]["skillList"] == ["MySQL", "Node.js", "GitHub"], (
+        f"Step 11 failed: canonical skillList wrong: {cleaned['technicalSkills'][0]['skillList']}"
+    )
+    assert len(cleaned["technicalSkills"]) == 1, (
+        "Step 11 failed: empty-skillList category not dropped"
+    )
+    assert cleaned["projects"][0]["skillstack"] == ["MySQL", "Power BI", "PostgreSQL"], (
+        f"Step 11 failed: canonical skillstack wrong: {cleaned['projects'][0]['skillstack']}"
+    )
+    # Every item carries a stable vault_id UUID.
+    all_items = [
+        item
+        for section in (
+            "education", "experiences", "projects",
+            "technicalSkills", "responsibilities", "achievements",
+        )
+        for item in cleaned[section]
+    ]
+    assert all_items and all(uuid.UUID(item["vault_id"]) for item in all_items), (
+        "Step 11 failed: missing/invalid vault_id UUIDs"
+    )
+    # Idempotent round-trip: re-sanitizing keeps canonical skills + vault_ids stable.
+    again = sanitize_vault_payload(cleaned)
+    assert again["technicalSkills"][0]["skillList"] == cleaned["technicalSkills"][0]["skillList"], (
+        "Step 11 failed: skill tags not stable across sanitize round-trips"
+    )
+    assert again["education"][0]["vault_id"] == cleaned["education"][0]["vault_id"], (
+        "Step 11 failed: vault_id not stable across sanitize round-trips"
+    )
+
+    # --- 3. Completion percentage + Red/Yellow/Green ring bands
+    assert compute_completion({}) == 0, "Step 11 failed: empty vault not 0%"
+    assert completion_band(0) == "red" and completion_band(39) == "red", (
+        "Step 11 failed: 0-39% not red"
+    )
+    assert completion_band(40) == "amber" and completion_band(79) == "amber", (
+        "Step 11 failed: 40-79% not amber"
+    )
+    assert completion_band(80) == "green" and completion_band(100) == "green", (
+        "Step 11 failed: 80-100% not green"
+    )
+    full_payload = {
+        "personalDetails": {key: f"val-{key}" for key in PERSONAL_DETAILS_KEYS},
+        "education": [{}, {}, {}],
+        "experiences": [{}, {}, {}],
+        "projects": [{}, {}, {}],
+        "technicalSkills": [
+            {"category": "A", "skillList": ["mysql"]},
+            {"category": "B", "skillList": ["aws"]},
+            {"category": "C", "skillList": ["github"]},
+        ],
+        "responsibilities": [{}, {}, {}],
+        "achievements": [{}, {}, {}],
+    }
+    assert compute_completion(sanitize_vault_payload(full_payload)) == 100, (
+        "Step 11 failed: fully populated vault != 100%"
+    )
+
+    # --- 4. HTTP contract through the REAL app (fake MongoDB, mocked Google
+    #         verify): full auth → vault CRUD round-trip → logout.
+    fake_store: dict = {}
+    fake_user = {
+        "google_sub": google_payload["sub"],
+        "email": google_payload["email"],
+        "name": google_payload["name"],
+        "avatar_url": google_payload["picture"],
+        "created_at": None,
+        "last_login_at": None,
+    }
+
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_store.get(("vault", query.get("user_id")))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_store[("vault", query["user_id"])] = copy.deepcopy(doc)
+        return MagicMock()
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+
+    client = TestClient(app)
+
+    # Unauthenticated contract: 401 before any DB access; 422 on bad bodies.
+    assert client.get("/api/auth/me").status_code == 401, "Step 11 failed: /me not 401"
+    assert client.get("/api/vault").status_code == 401, "Step 11 failed: GET vault not 401"
+    assert client.put("/api/vault", json={"personalDetails": {}}).status_code == 401, (
+        "Step 11 failed: PUT vault not 401"
+    )
+    assert client.post("/api/auth/google", json={}).status_code == 422, (
+        "Step 11 failed: empty Google body not 422"
+    )
+
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        # First login: user upsert + vault init + HTTP-only session cookie.
+        login = client.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login.status_code == 200, f"Step 11 failed: Google login {login.status_code}: {login.text}"
+        session = login.json()
+        assert session["user"]["google_sub"] == google_payload["sub"], (
+            "Step 11 failed: login user shape"
+        )
+        assert session["vault"]["personalDetails"]["firstname"] == "Ada", (
+            "Step 11 failed: first-login vault not Google-seeded over HTTP"
+        )
+        assert session["completion"] == compute_completion(session["vault"]), (
+            "Step 11 failed: login completion mismatch"
+        )
+        assert session["band"] == completion_band(session["completion"]), (
+            "Step 11 failed: login band mismatch"
+        )
+        assert SESSION_COOKIE_NAME in client.cookies, (
+            "Step 11 failed: session cookie not set"
+        )
+
+        # READ: GET /api/vault round-trips the stored document.
+        fetched = client.get("/api/vault")
+        assert fetched.status_code == 200, "Step 11 failed: GET vault not 200"
+        assert fetched.json()["vault"]["personalDetails"]["email"] == "ada.lovelace@example.com", (
+            "Step 11 failed: fetched vault email mismatch"
+        )
+
+        # CREATE/UPDATE: PUT with UNLIMITED entries + canonical skill casing.
+        put = client.put("/api/vault", json={
+            "personalDetails": {
+                "firstname": "Ada", "lastname": "Lovelace",
+                "email": "ada@example.com", "phone": "+91 12345",
+            },
+            "education": [{"organisation": "XYZ", "degree": "B.Tech"} for _ in range(5)],
+            "experiences": [{"jobtitle": "SWE"}],
+            "projects": [{"projecttitle": "P", "skillstack": ["mysql", "power bi"]}],
+            "technicalSkills": [{"category": "Languages", "skillList": ["mysql", "nodejs"]}],
+            "responsibilities": [{"position": "Lead"}],
+            "achievements": [{"achtitle": "A", "achdesc": "B"}],
+        })
+        assert put.status_code == 200, f"Step 11 failed: PUT vault {put.status_code}: {put.text}"
+        put_body = put.json()
+        stored = put_body["vault"]
+        assert len(stored["education"]) == 5, "Step 11 failed: HTTP PUT dropped unlimited entries"
+        assert stored["technicalSkills"][0]["skillList"] == ["MySQL", "Node.js"], (
+            f"Step 11 failed: HTTP PUT canonical casing: {stored['technicalSkills'][0]['skillList']}"
+        )
+        assert stored["projects"][0]["skillstack"] == ["MySQL", "Power BI"], (
+            f"Step 11 failed: HTTP PUT canonical skillstack: {stored['projects'][0]['skillstack']}"
+        )
+        assert put_body["completion"] == compute_completion(stored), (
+            "Step 11 failed: PUT completion mismatch"
+        )
+        assert put_body["band"] == completion_band(put_body["completion"]), (
+            "Step 11 failed: PUT band mismatch"
+        )
+
+        # DELETE (via full-document replace): empty the sections back down.
+        trimmed = client.put("/api/vault", json={
+            "personalDetails": {"firstname": "Ada"},
+            "technicalSkills": [{"category": "Languages", "skillList": ["mysql"]}],
+        })
+        assert trimmed.status_code == 200, "Step 11 failed: trimming PUT not 200"
+        assert trimmed.json()["vault"]["education"] == [], (
+            "Step 11 failed: sections not deletable via PUT"
+        )
+        assert trimmed.json()["vault"]["technicalSkills"][0]["skillList"] == ["MySQL"], (
+            "Step 11 failed: trimmed PUT lost canonical casing"
+        )
+
+        # /api/auth/me returns the session shape with the cookie attached.
+        me = client.get("/api/auth/me")
+        assert me.status_code == 200, "Step 11 failed: /me not 200"
+        assert me.json()["user"]["google_sub"] == google_payload["sub"], (
+            "Step 11 failed: /me user shape"
+        )
+
+        # LOGOUT clears the cookie cleanly — the vault drops back to 401.
+        out = client.post("/api/auth/logout")
+        assert out.status_code == 200, "Step 11 failed: logout not 200"
+        assert client.get("/api/vault").status_code == 401, (
+            "Step 11 failed: vault still reachable after logout"
+        )
+
+    print(f"google baseline: firstname={personal['firstname']!r} lastname={personal['lastname']!r} "
+          f"→ completion {compute_completion(first_vault)}% ({completion_band(compute_completion(first_vault))})")
+    print(f"canonical vault skills: {cleaned['technicalSkills'][0]['skillList']} / "
+          f"skillstack {cleaned['projects'][0]['skillstack']}")
+    print(f"ring bands: 0→{completion_band(0)} · 40→{completion_band(40)} · "
+          f"80→{completion_band(80)} · 100→{completion_band(100)}; full vault → "
+          f"{compute_completion(sanitize_vault_payload(full_payload))}%")
+    print(f"HTTP round-trip: login={login.status_code} get={fetched.status_code} "
+          f"put={put.status_code} trim={trimmed.status_code} me={me.status_code} "
+          f"logout={out.status_code} post-logout={client.get('/api/vault').status_code}")
+
+
+test_step11_google_auth_vault_and_completion()
