@@ -50,6 +50,7 @@ import json
 import os
 import re
 from datetime import date
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 try:  # Load .env automatically when python-dotenv is installed.
@@ -192,6 +193,10 @@ _PHONE_RE = re.compile(r"^\+?[0-9\s\-]{10,15}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Mirrors the frontend rule ^[\p{L}0-9\s+#./-]+$ (letters/digits/space/#/+/./-).
 _SKILL_BAD_CHARS_RE = re.compile(r"[^\w\s#./+-]", re.UNICODE)
+# Padded " / " compounds (e.g. "react / redux") are invalid compound
+# separators and ARE split — unlike unpadded slashes, which stay valid tag
+# characters so tech terms like "C++/Java" are never erroneously split.
+_SKILL_PADDED_SLASH_RE = re.compile(r"\s+/\s+")
 _BULLET_PREFIX_RE = re.compile(
     r"^[\s\u2022\u2023\u25aa\u25cf\u25e6\u2043\u2013\u2014\-*+>]+(?=\s|$)"
 )
@@ -365,36 +370,80 @@ def _clean_skill_text(value: Any) -> str:
     return text
 
 
-def _capitalize_skill(text: str) -> str:
-    """Uppercase the first letter while preserving internal camelCase/acronyms.
+_CANONICAL_TAGS_PATH = Path(__file__).resolve().parent / "skillWords" / "canonicalTags.json"
 
-    ``"fastAPI"`` -> ``"FastAPI"``, ``"python"`` -> ``"Python"`` — every skill
-    tag on the CV always starts with an uppercase first letter.
+
+def _load_canonical_skill_tags() -> Dict[str, str]:
+    """Load the shared canonical skill-tag casing dictionary.
+
+    ``pipeline/skillWords/canonicalTags.json`` maps lowercase skill keys to
+    their exact industry-standard casing (``mysql`` -> ``MySQL``,
+    ``power bi`` -> ``Power BI``, ``nodejs`` -> ``Node.js``, ``github`` ->
+    ``GitHub``, ``aws`` -> ``AWS`` …). A byte-identical copy lives at
+    ``VyaparDock/src/components/Create_Resume/utils/canonicalTags.json``
+    (the two repos deploy separately, so there is no cross-repo import).
+    A missing/corrupt file degrades gracefully to an empty lookup — the
+    fallback capitalization still applies.
     """
+    try:
+        with open(_CANONICAL_TAGS_PATH, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(key).strip().lower(): str(value)
+        for key, value in data.items()
+        if isinstance(value, str) and str(key).strip()
+    }
+
+
+_CANONICAL_SKILL_TAGS: Dict[str, str] = _load_canonical_skill_tags()
+
+
+def _capitalize_skill(text: str) -> str:
+    """Canonical-aware capitalization for skill tags — NO AI model involved.
+
+    1. Looks up ``text.trim().lower()`` in the shared ``canonicalTags.json``
+       dictionary and returns the exact industry-standard casing when matched
+       (``mysql`` -> ``MySQL``, ``power bi`` -> ``Power BI``,
+       ``postgresql`` -> ``PostgreSQL``, ``nodejs`` -> ``Node.js``,
+       ``github`` -> ``GitHub``, ``aws`` -> ``AWS``).
+    2. Otherwise falls back to ``text[:1].upper() + text[1:]`` so unknown/
+       custom tags still preserve internal user casing (``fastAPI`` ->
+       ``FastAPI``).
+    """
+    canonical = _CANONICAL_SKILL_TAGS.get((text or "").strip().lower())
+    if canonical:
+        return canonical
     return text[:1].upper() + text[1:] if text else text
 
 
 def _split_skill_fragments(value: Any) -> List[str]:
     """Split a raw skill string into valid candidate tag fragments.
 
-    Invalid/compound tags (disallowed separators like ``,``/``;``/``&``, or
-    over-long compound strings) are split on every disallowed character; over-
-    long fragments are further compressed on whitespace. Fragments that still
-    cannot match the frontend tag validation regex are dropped.
+    Invalid/compound tags (disallowed separators like ``,``/``;``/``&``/``|``,
+    padded `` / `` compounds, or over-long compound strings) are split apart;
+    over-long fragments are further compressed on whitespace. Dots and
+    UNPADDED slashes stay intact, so tech terms like ``Node.js``, ``Next.js``
+    or ``C++/Java`` are never erroneously split. Fragments that still cannot
+    match the frontend tag validation regex are dropped.
     """
     fragments: List[str] = []
-    for piece in _SKILL_BAD_CHARS_RE.split(_as_str(value)):
-        piece = piece.strip()
-        if not piece:
-            continue
-        if len(piece) <= SKILL_TEXT_MAX_LEN:
-            fragments.append(piece)
-            continue
-        # Compound over-long fragment — compress by splitting on whitespace.
-        for word in piece.split():
-            word = word.strip()
-            if word and len(word) <= SKILL_TEXT_MAX_LEN:
-                fragments.append(word)
+    for chunk in _SKILL_BAD_CHARS_RE.split(_as_str(value)):
+        for piece in _SKILL_PADDED_SLASH_RE.split(chunk):
+            piece = piece.strip()
+            if not piece:
+                continue
+            if len(piece) <= SKILL_TEXT_MAX_LEN:
+                fragments.append(piece)
+                continue
+            # Compound over-long fragment — compress by splitting on whitespace.
+            for word in piece.split():
+                word = word.strip()
+                if word and len(word) <= SKILL_TEXT_MAX_LEN:
+                    fragments.append(word)
     return fragments
 
 

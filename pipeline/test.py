@@ -604,9 +604,9 @@ def test_step10_tag_sanitizer_dates_and_guardrail() -> None:
         f"Step 10 failed: tag splitting/capitalization: {stack_a}"
     )
     stack_b = draft["projects"][1]["skillstack"]
-    # Per the spec formula tag[0].toUpperCase() + tag.slice(1), only the FIRST
-    # letter is uppercased — "power bi" has no internal capitals to preserve.
-    assert stack_b == ["Power bi", "Tableau", "Excel"], (
+    # "power bi" resolves to its canonical industry casing "Power BI" via the
+    # shared canonicalTags.json dictionary (see part 5 below).
+    assert stack_b == ["Power BI", "Tableau", "Excel"], (
         f"Step 10 failed: disallowed-separator splitting: {stack_b}"
     )
     langs = draft["technicalskills"][0]["skillList"]
@@ -716,9 +716,64 @@ def test_step10_tag_sanitizer_dates_and_guardrail() -> None:
         "Step 10 failed: refinement prompt lacks the manual-only guardrail rule"
     )
 
+    # --- 5. Canonical casing for well-known technical terms via the shared
+    #         canonicalTags.json dictionary (pure lookup — zero AI calls).
+    canonical_cases = {
+        "mysql": "MySQL",
+        "POWER BI": "Power BI",
+        "postgresql": "PostgreSQL",
+        "mongodb": "MongoDB",
+        "nodejs": "Node.js",
+        "node.js": "Node.js",
+        "github": "GitHub",
+        "aws": "AWS",
+    }
+    for raw_tag, canonical in canonical_cases.items():
+        assert step6._capitalize_skill(raw_tag) == canonical, (
+            f"Step 10 failed: {raw_tag!r} != canonical {canonical!r} "
+            f"(got {step6._capitalize_skill(raw_tag)!r})"
+        )
+    # Unknown/custom tags fall back to first-letter capitalization that
+    # preserves internal user casing.
+    assert step6._capitalize_skill("fastAPI") == "FastAPI", (
+        "Step 10 failed: fallback capitalization lost internal casing"
+    )
+    assert step6._capitalize_skill("myCustomTool") == "MyCustomTool", (
+        "Step 10 failed: fallback capitalization for custom tags"
+    )
+    # Splitting keeps dotted tech terms (Node.js / Next.js) and unpadded
+    # slashes intact while still splitting , | & and padded " / " compounds.
+    frags = step6._split_skill_fragments("Node.js, Next.js & mysql|MongoDB / Tableau / power bi")
+    assert "Node.js" in frags and "Next.js" in frags, (
+        f"Step 10 failed: dotted tech terms erroneously split: {frags}"
+    )
+    assert "MongoDB" in frags and "Tableau" in frags and "power bi" in frags, (
+        f"Step 10 failed: compound separators not split: {frags}"
+    )
+    assert not any("/" in f for f in frags), f"Step 10 failed: padded slash not split: {frags}"
+    # End-to-end through the sanitizer: canonical casing lands on the CV and
+    # custom tags keep the fallback capitalization.
+    canon = sanitize_resume_draft(
+        {
+            "technicalskills": [
+                {"category": "Languages", "skillList": ["mysql", "nodejs", "github", "aws"]}
+            ],
+            "projects": [
+                {"projecttitle": "P", "skillstack": ["power bi", "postgresql", "customTool"]}
+            ],
+        }
+    )[0]
+    assert canon["technicalskills"][0]["skillList"] == ["MySQL", "Node.js", "GitHub", "AWS"], (
+        f"Step 10 failed: canonical CV skillList: {canon['technicalskills'][0]['skillList']}"
+    )
+    assert canon["projects"][0]["skillstack"] == ["Power BI", "PostgreSQL", "CustomTool"], (
+        f"Step 10 failed: canonical CV skillstack: {canon['projects'][0]['skillstack']}"
+    )
+
     print("\n===== STEP 10: TAG SANITIZER, DEFAULT DATES & MANUAL-ONLY GUARDRAIL PASSED =====")
     print(f"split skillstacks: {stack_a} / {stack_b}")
     print(f"capitalized skillList: {langs}")
+    print(f"canonical casing: {canonical_cases}")
     print(f"default dates: start={today}, current end='Present'")
     print(f"guarded CV skills after blocked auto-insert: {sorted(guarded_skills)}")
 
