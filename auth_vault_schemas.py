@@ -116,12 +116,19 @@ class ProjectIngestRequest(BaseModel):
 
 
 class ProjectIngestResponse(BaseModel):
-    """``{ bullets, suggestedSkills, warnings }`` — reviewable, never auto-applied.
+    """``{ bullets, suggestedSkills, warnings, extracted* }`` — reviewable, never auto-applied.
 
     ``suggestedSkills`` are canonical-cased (canonicalTags.json) and verified
     present in the source material; ``warnings`` carry the zero-hallucination
     guardrail notes (fabricated-metric flags, dropped unverifiable candidates,
-    existing-skill dedupes, proof-fetch fallbacks).
+    existing-skill dedupes, proof-fetch fallbacks, discarded README metadata).
+
+    The ``extracted*`` fields (FINAL v2 polish) surface a project's title and
+    timeline ONLY when explicitly stated in the source material — each is
+    deterministically validated (title must appear verbatim; dates must match
+    the vault YYYY-MM / YYYY-MM-DD format AND appear in the source; "Present"
+    is allowed for the end date only when the source says so) and blanked to
+    "" otherwise. The frontend auto-fills them into EMPTY project fields only.
     """
 
     bullets: List[str] = Field(default_factory=list, description="2-4 ATS-friendly bullet points.")
@@ -130,6 +137,19 @@ class ProjectIngestResponse(BaseModel):
         description="Canonical-cased skills explicitly present in the source (user accepts/merges).",
     )
     warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")
+    extractedTitle: str = Field(
+        default="",
+        max_length=200,
+        description="Project title when explicitly stated in the source, else \"\" (never guessed).",
+    )
+    extractedStartDate: str = Field(
+        default="",
+        description="Start date in the vault YYYY-MM / YYYY-MM-DD format when explicitly stated, else \"\".",
+    )
+    extractedEndDate: str = Field(
+        default="",
+        description="End date (YYYY-MM / YYYY-MM-DD / \"Present\") when explicitly stated, else \"\".",
+    )
 
 
 class QuickCraftAutoSelectRequest(BaseModel):

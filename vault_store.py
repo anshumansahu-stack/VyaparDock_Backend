@@ -37,11 +37,18 @@ Sanitization policy (deliberate split):
     / malformed values are replaced with a fresh UUID.
   • Unknown keys are dropped (the personalDetails 13-key schema is strict).
 
-Completion model (weighted, sums to 100):
+Completion model (weighted, sums to 100) — FINAL v2 polish:
   personalDetails 25 (filled keys / 13) · education 15 · experiences 15 ·
   projects 10 · technicalSkills 20 · responsibilities 10 · achievements 5 —
-  each array section scores ``min(entries, 3) / 3`` (3+ entries = full marks).
-  Ring bands: red < 40 · amber 40–79 · green >= 80.
+  each array section scores its FULL weight as soon as it carries at least
+  ONE VALID entry (any non-empty field; ghost/blank cards never count), so
+  personalDetails 13/13 + 1+ valid entry in every array section reaches
+  exactly 100%. The legacy ``min(entries, 3) / 3`` ramp made 100% unreachable
+  for populated-but-compact vaults (the reported "stuck at 85%" symptom —
+  e.g. 13/13 personal + 2-entry education/experiences + 2-entry POR/AOC
+  scored 85 with every section visibly populated). Partial scaling: personal
+  keys scale k/13; each array section contributes its weight only at >= 1
+  valid entry. Ring bands unchanged: red < 40 · amber 40–79 · green >= 80.
 """
 
 from __future__ import annotations
@@ -98,7 +105,10 @@ COMPLETION_WEIGHTS: Dict[str, int] = {
     "achievements": 5,
 }
 PERSONAL_FIELD_COUNT = len(PERSONAL_DETAILS_KEYS)
-ARRAY_FULL_MARK_COUNT = 3
+# A section reaches its full weight with ONE valid entry (any non-empty field)
+# — the legacy 3-entry ramp capped populated vaults below 100% (the reported
+# "stuck at 85%" symptom). Ghost entries (all fields blank) never count.
+SECTION_FULL_MARK_ENTRIES = 1
 
 # Subphase 2C — optional project-entry extensions (clamps for the two text
 # fields; projectType is coerced to the "technical"/"non_technical" pair).
@@ -227,8 +237,43 @@ def sanitize_vault_payload(raw: Any) -> Dict[str, Any]:
     }
 
 
+def _entry_has_content(entry: Any) -> bool:
+    """True when a vault entry carries at least one non-empty field.
+
+    Ghost entries (a freshly added but untouched card — all fields blank)
+    never count toward completion. ``vault_id`` is excluded (every sanitized
+    entry carries one by construction) and ``isCurrent`` is excluded (an
+    unchecked/checked box is a flag, not a fact — an entry whose ONLY content
+    is the current checkbox stays a ghost).
+    """
+    if not isinstance(entry, dict):
+        return False
+    for key, value in entry.items():
+        if key in ("vault_id", "isCurrent"):
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                return True
+        elif value is None:
+            continue
+        elif isinstance(value, bool):
+            if value:
+                return True
+        elif isinstance(value, (list, tuple, dict)):
+            if len(value) > 0:
+                return True
+        else:
+            return True
+    return False
+
+
 def compute_completion(vault: Any) -> int:
-    """Weighted 0-100 vault completion percentage (see module docstring)."""
+    """Weighted 0-100 vault completion percentage (see module docstring).
+
+    personalDetails scales k/13; every array section contributes its FULL
+    weight at >= 1 valid entry — so a 13/13-personal vault with one valid
+    entry per section scores exactly 100%.
+    """
     if not isinstance(vault, dict):
         vault = {}
     personal = vault.get("personalDetails")
@@ -241,8 +286,12 @@ def compute_completion(vault: Any) -> int:
         if section == "personalDetails":
             continue
         entries = vault.get(section)
-        count = len(entries) if isinstance(entries, list) else 0
-        total += weight * (min(count, ARRAY_FULL_MARK_COUNT) / ARRAY_FULL_MARK_COUNT)
+        valid_count = (
+            sum(1 for entry in entries if _entry_has_content(entry))
+            if isinstance(entries, list)
+            else 0
+        )
+        total += weight * (1.0 if valid_count >= SECTION_FULL_MARK_ENTRIES else 0.0)
     return int(round(total))
 
 

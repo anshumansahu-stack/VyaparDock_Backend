@@ -77,7 +77,8 @@ _MIN_DICT_SCAN_KEY_LEN = 2
 INGEST_SYSTEM_PROMPT = (
     "You are Garud (🦅 The VyaparBot), VyaparDock's source-grounded project-analysis "
     "engine. You turn a project's README/notes (or proof-link metadata) into 2-4 crisp, "
-    "high-impact, ATS-friendly resume bullet points plus a list of candidate skills.\n\n"
+    "high-impact, ATS-friendly resume bullet points, a list of candidate skills, and — "
+    "ONLY when explicitly stated — the project's title and timeline.\n\n"
     "HARD RULES (zero hallucination):\n"
     "1. Every bullet starts with a strong action verb (Built, Designed, Analyzed, Led…).\n"
     "2. Quantify ONLY with numbers that appear VERBATIM in the source material. NEVER "
@@ -88,8 +89,16 @@ INGEST_SYSTEM_PROMPT = (
     "outcomes — never inject technical jargon.\n"
     "5. candidate_skills: ONLY technologies/domain terms explicitly present in the "
     "source material (verbatim or an obvious casing variant). Empty list when none.\n"
-    "6. Respond with a single JSON object and nothing else: "
-    '{"bullets": [string, ...], "candidate_skills": [string, ...]}'
+    "6. extracted_title: the project title ONLY when clearly stated in the source "
+    "(heading or text), copied verbatim — otherwise \"\". extracted_start_date / "
+    "extracted_end_date: ONLY when explicitly stated in the source, in the exact "
+    "YYYY-MM or YYYY-MM-DD format; \"Present\" for the end date ONLY when the "
+    "source explicitly states the project is ongoing. NEVER guess, derive from "
+    "other dates, or default to today — use \"\" whenever it is not explicit.\n"
+    "7. Respond with a single JSON object and nothing else: "
+    '{"bullets": [string, ...], "candidate_skills": [string, ...], '
+    '"extracted_title": string, "extracted_start_date": string, '
+    '"extracted_end_date": string}'
 )
 
 
@@ -112,7 +121,8 @@ def _build_ingest_user_prompt(request: ProjectIngestRequest, source_text: str) -
     )
     parts.append(
         "TASK: Return the JSON object "
-        + '{"bullets": [...], "candidate_skills": [...]} with '
+        + '{"bullets": [...], "candidate_skills": [...], "extracted_title": "...", '
+        + '"extracted_start_date": "...", "extracted_end_date": "..."} with '
         + f"{BULLET_MIN}-{BULLET_MAX} bullets following every hard rule."
     )
     return "\n\n".join(parts)
@@ -299,6 +309,77 @@ def _extract_verified_skills(
     return filtered
 
 
+# --- README title/date metadata extraction (FINAL v2 polish) -------------------
+# Strict anti-fabrication formats: the vault date inputs render YYYY-MM-DD
+# (bare "YYYY-MM" also accepted per the extraction contract), and "Present"
+# is legal for the END date only. Anything else blanks to "" with a warning.
+INGEST_TITLE_MAX_LEN = 200
+_INGEST_DATE_FULL_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+_INGEST_DATE_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _extract_readme_metadata(
+    raw: Dict[str, Any], source_text: str, warnings: List[str]
+) -> Dict[str, str]:
+    """Deterministic README title/date guard — the model only proposes.
+
+    A value is kept ONLY when it is explicitly present in the source material:
+      • extractedTitle — kept when the (clamped ≤200-char) string appears in
+        the source verbatim (case-insensitive); anything else → "";
+      • extractedStartDate — kept only in the exact YYYY-MM or YYYY-MM-DD
+        vault format AND present in the source; "Present" is never a start;
+      • extractedEndDate — same formats plus the literal "Present" when the
+        source explicitly states the project is ongoing.
+    Anti-fabrication: never guessed, never derived from other dates, never
+    defaulted to today — every rejected value blanks to "" with a warning.
+    """
+    haystack = source_text.lower()
+
+    title = str(raw.get("extracted_title") or "").strip()
+    title = title[:INGEST_TITLE_MAX_LEN].strip()
+    if title and title.lower() not in haystack:
+        warnings.append(
+            f"Discarded the model-suggested project title '{title}' — it is not "
+            "explicitly stated in the source material (anti-fabrication rule)."
+        )
+        title = ""
+
+    def _clean_date(value: Any, field_label: str, allow_present: bool) -> str:
+        candidate = str(value or "").strip()
+        if not candidate:
+            return ""
+        if candidate.lower() == "present":
+            if not allow_present:
+                warnings.append(
+                    f"Discarded the model-suggested {field_label} 'Present' — "
+                    "'Present' is only legal for an end date (anti-fabrication rule)."
+                )
+                return ""
+        elif not (
+            _INGEST_DATE_FULL_RE.match(candidate) or _INGEST_DATE_MONTH_RE.match(candidate)
+        ):
+            warnings.append(
+                f"Discarded the model-suggested {field_label} '{candidate}' — not in "
+                "the YYYY-MM / YYYY-MM-DD vault format (anti-fabrication rule)."
+            )
+            return ""
+        if candidate.lower() not in haystack:
+            warnings.append(
+                f"Discarded the model-suggested {field_label} '{candidate}' — not "
+                "explicitly present in the source material (anti-fabrication rule)."
+            )
+            return ""
+        return candidate
+
+    start = _clean_date(raw.get("extracted_start_date"), "start date", allow_present=False)
+    end = _clean_date(raw.get("extracted_end_date"), "end date", allow_present=True)
+    return {
+        "extractedTitle": title,
+        "extractedStartDate": start,
+        "extractedEndDate": end,
+    }
+
+
 def generate_project_ingest(request: ProjectIngestRequest) -> ProjectIngestResponse:
     """Garud-powered smart project ingestion (Subphase 2C).
 
@@ -391,8 +472,10 @@ def generate_project_ingest(request: ProjectIngestRequest) -> ProjectIngestRespo
         [str(skill) for skill in (request.existingSkills or [])],
         warnings,
     )
+    metadata = _extract_readme_metadata(raw, source_text, warnings)
     return ProjectIngestResponse(
         bullets=bullets,
         suggestedSkills=suggested_skills,
         warnings=warnings,
+        **metadata,
     )

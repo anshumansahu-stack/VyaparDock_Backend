@@ -929,18 +929,23 @@ def test_step11_google_auth_vault_and_completion():
     assert completion_band(80) == "green" and completion_band(100) == "green", (
         "Step 11 failed: 80-100% not green"
     )
+    # FINAL v2 polish — the completion model awards a section's FULL weight at
+    # >= 1 VALID entry, so one content-carrying entry per section (plus 13/13
+    # personal keys) must score exactly 100%. The legacy `{}` ghost fixtures
+    # and the min(entries, 3)/3 ramp are both gone — see Step 15 for the full
+    # ghost-proof / proportional-scaling contract.
     full_payload = {
         "personalDetails": {key: f"val-{key}" for key in PERSONAL_DETAILS_KEYS},
-        "education": [{}, {}, {}],
-        "experiences": [{}, {}, {}],
-        "projects": [{}, {}, {}],
+        "education": [{"organisation": "IIT"}],
+        "experiences": [{"jobtitle": "SWE", "employer": "Acme"}],
+        "projects": [{"projecttitle": "Proj"}],
         "technicalSkills": [
             {"category": "A", "skillList": ["mysql"]},
             {"category": "B", "skillList": ["aws"]},
             {"category": "C", "skillList": ["github"]},
         ],
-        "responsibilities": [{}, {}, {}],
-        "achievements": [{}, {}, {}],
+        "responsibilities": [{"position": "Lead"}],
+        "achievements": [{"achtitle": "Winner", "achdesc": "Hackathon"}],
     }
     assert compute_completion(sanitize_vault_payload(full_payload)) == 100, (
         "Step 11 failed: fully populated vault != 100%"
@@ -1258,9 +1263,13 @@ def test_step12_project_ingest():
         })
     assert fallback.status_code == 200, f"Step 12 failed: fallback status {fallback.status_code}"
     body = fallback.json()
-    assert set(body.keys()) == {"bullets", "suggestedSkills", "warnings"}, (
-        "Step 12 failed: response contract keys"
-    )
+    # FINAL v2 polish — the response contract grew the three README-metadata
+    # keys (extractedTitle / extractedStartDate / extractedEndDate); this
+    # fixture's mocked completion returns none of them, so they default to "".
+    assert set(body.keys()) == {
+        "bullets", "suggestedSkills", "warnings",
+        "extractedTitle", "extractedStartDate", "extractedEndDate",
+    }, "Step 12 failed: response contract keys"
     assert body["bullets"], "Step 12 failed: bullets empty on proof-URL flow"
     assert any("proof url" in w.lower() for w in body["warnings"]), (
         "Step 12 failed: fetch-fallback warning missing"
@@ -1800,3 +1809,226 @@ def test_step14_entry_refine_and_tag_audit():
 
 
 test_step14_entry_refine_and_tag_audit()
+
+
+## Step 15: FINAL v2 Vault polish — the 100%-reachable completion model (one
+##          VALID entry per section, ghost-proof) + README title/date
+##          auto-extraction with strict anti-fabrication guards (mocked NIM)
+def test_step15_vault_completion_and_readme_metadata():
+    import pipeline.step7_projectIngest as step7
+    from auth_session import PERSONAL_DETAILS_KEYS
+    from auth_vault_schemas import ProjectIngestRequest
+    from vault_store import (
+        compute_completion,
+        completion_band,
+        sanitize_vault_payload,
+    )
+
+    print("\n===== STEP 15: VAULT COMPLETION 100% + README METADATA EXTRACTION =====")
+
+    # --- 1. 100% contract: personalDetails 13/13 + 1 VALID entry per section
+    personal_full = {key: f"value-{index}" for index, key in enumerate(PERSONAL_DETAILS_KEYS)}
+    assert len(personal_full) == 13, "Step 15 failed: personalDetails keys != 13"
+    one_entry_vault = sanitize_vault_payload({
+        "personalDetails": personal_full,
+        "education": [{"organisation": "IIT"}],
+        "experiences": [{"jobtitle": "SWE", "employer": "Acme"}],
+        "projects": [{"projecttitle": "Proj", "skillstack": ["mysql"]}],
+        "technicalSkills": [{"category": "Languages", "skillList": ["python"]}],
+        "responsibilities": [{"position": "Lead"}],
+        "achievements": [{"achtitle": "Winner", "achdesc": "Hackathon"}],
+    })
+    completion_100 = compute_completion(one_entry_vault)
+    assert completion_100 == 100, (
+        f"Step 15 failed: 1-valid-entry vault scored {completion_100}%, expected 100"
+    )
+    assert completion_band(completion_100) == "green", "Step 15 failed: 100% not green"
+
+    # --- 2. Proportional partial scaling (the documented breakdown):
+    #     12/13 personal keys (altphone blank) + every section >= 1 valid entry
+    #     = 25*12/13 + 75 = 98 (the dummy-seed profile shape).
+    personal_12 = {
+        key: f"value-{index}"
+        for index, key in enumerate(PERSONAL_DETAILS_KEYS)
+        if key != "altphone"
+    }
+    partial_vault = sanitize_vault_payload({
+        "personalDetails": personal_12,
+        "education": [{"organisation": "IIT"}],
+        "experiences": [{"jobtitle": "SWE"}],
+        "projects": [{"projecttitle": "Proj"}],
+        "technicalSkills": [{"category": "L", "skillList": ["python"]}],
+        "responsibilities": [{"position": "Lead"}],
+        "achievements": [{"achtitle": "A"}],
+    })
+    assert compute_completion(partial_vault) == round(25 * 12 / 13 + 75), (
+        f"Step 15 failed: 12/13+sections != 98: {compute_completion(partial_vault)}"
+    )
+
+    # --- 3. Ghost entries never count + per-section proportional loss:
+    #     a blank education card drops exactly the 15-point education weight.
+    ghost_vault = sanitize_vault_payload({
+        "personalDetails": personal_full,
+        "education": [{}],  # ghost — added but untouched
+        "experiences": [{"jobtitle": "SWE"}],
+        "projects": [{"projecttitle": "Proj"}],
+        "technicalSkills": [{"category": "L", "skillList": ["python"]}],
+        "responsibilities": [{"position": "Lead"}],
+        "achievements": [{"achtitle": "A"}],
+    })
+    assert compute_completion(ghost_vault) == 85, (
+        f"Step 15 failed: ghost education entry counted: {compute_completion(ghost_vault)}"
+    )
+    # An isCurrent-only entry is still a ghost (the flag is not a fact).
+    flag_only = sanitize_vault_payload({
+        "personalDetails": personal_full,
+        "education": [{"isCurrent": True}],
+        "experiences": [{"jobtitle": "SWE"}],
+        "projects": [{"projecttitle": "Proj"}],
+        "technicalSkills": [{"category": "L", "skillList": ["python"]}],
+        "responsibilities": [{"position": "Lead"}],
+        "achievements": [{"achtitle": "A"}],
+    })
+    assert compute_completion(flag_only) == 85, (
+        f"Step 15 failed: isCurrent-only entry counted as content: "
+        f"{compute_completion(flag_only)}"
+    )
+    # Empty vault stays 0% (unchanged contract).
+    assert compute_completion(sanitize_vault_payload({})) == 0, (
+        "Step 15 failed: empty vault != 0"
+    )
+
+    # --- 4. README metadata: explicit title + dates are extracted
+    readme = (
+        "# Netflix Content Analysis\n"
+        "Duration: 2024-09-15 to 2024-11-30\n"
+        "Built an EDA pipeline using Python and PostgreSQL.\n"
+    )
+    client = MagicMock()
+    client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "bullets": ["Analyzed Netflix content trends with Python."],
+            "candidate_skills": [],
+            "extracted_title": "Netflix Content Analysis",
+            "extracted_start_date": "2024-09-15",
+            "extracted_end_date": "2024-11-30",
+        })
+    )
+    with patch.object(step7, "_create_nim_client", return_value=client):
+        result = step7.generate_project_ingest(
+            ProjectIngestRequest(projectType="technical", rawText=readme)
+        )
+    assert result.extractedTitle == "Netflix Content Analysis", (
+        f"Step 15 failed: title extraction: {result.extractedTitle!r}"
+    )
+    assert result.extractedStartDate == "2024-09-15", "Step 15 failed: start date extraction"
+    assert result.extractedEndDate == "2024-11-30", "Step 15 failed: end date extraction"
+    assert not any("Discarded" in warning for warning in result.warnings), (
+        f"Step 15 failed: valid metadata warned: {result.warnings}"
+    )
+
+    # "Present" end date + YYYY-MM shapes are legal when explicitly stated;
+    # an absent title stays "" (never guessed from the heading).
+    ongoing_readme = "Movie Rec System\nOngoing since 2025-01 — Present.\nStreamlit app."
+    present_client = MagicMock()
+    present_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "bullets": ["Developed a movie recommendation system."],
+            "candidate_skills": [],
+            "extracted_title": "",
+            "extracted_start_date": "2025-01",
+            "extracted_end_date": "Present",
+        })
+    )
+    with patch.object(step7, "_create_nim_client", return_value=present_client):
+        ongoing = step7.generate_project_ingest(
+            ProjectIngestRequest(projectType="technical", rawText=ongoing_readme)
+        )
+    assert ongoing.extractedStartDate == "2025-01", "Step 15 failed: YYYY-MM start"
+    assert ongoing.extractedEndDate == "Present", "Step 15 failed: Present end date"
+    assert ongoing.extractedTitle == "", "Step 15 failed: absent title must stay blank"
+
+    # --- 5. Anti-fabrication: guessed title / dates / formats are blanked
+    bare_readme = "Built an ETL pipeline with Python."
+    guessing_client = MagicMock()
+    guessing_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "bullets": ["Built an ETL pipeline with Python."],
+            "candidate_skills": [],
+            # The model GUESSES a title + dates the source never states.
+            "extracted_title": "Totally Made Up Project",
+            "extracted_start_date": "2026-12-01",
+            "extracted_end_date": "Present",
+        })
+    )
+    with patch.object(step7, "_create_nim_client", return_value=guessing_client):
+        bare = step7.generate_project_ingest(
+            ProjectIngestRequest(projectType="technical", rawText=bare_readme)
+        )
+    assert bare.extractedTitle == "", "Step 15 failed: fabricated title survived"
+    assert bare.extractedStartDate == "", "Step 15 failed: fabricated start date survived"
+    assert bare.extractedEndDate == "", "Step 15 failed: unfounded 'Present' survived"
+    assert sum(1 for warning in bare.warnings if "Discarded" in warning) == 3, (
+        f"Step 15 failed: discarded-metadata warnings: {bare.warnings}"
+    )
+
+    # Malformed date shapes ("Sep 2024" / "15-11-2024") are rejected even when
+    # they appear verbatim in the source text.
+    sloppy_readme = "Netflix EDA — Sep 2024 to 15-11-2024 sprint."
+    sloppy_client = MagicMock()
+    sloppy_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "bullets": ["Analyzed Netflix content."],
+            "candidate_skills": [],
+            "extracted_title": "Netflix EDA",
+            "extracted_start_date": "Sep 2024",
+            "extracted_end_date": "15-11-2024",
+        })
+    )
+    with patch.object(step7, "_create_nim_client", return_value=sloppy_client):
+        sloppy = step7.generate_project_ingest(
+            ProjectIngestRequest(projectType="technical", rawText=sloppy_readme)
+        )
+    assert sloppy.extractedTitle == "Netflix EDA", "Step 15 failed: verbatim title lost"
+    assert sloppy.extractedStartDate == "", "Step 15 failed: malformed start format accepted"
+    assert sloppy.extractedEndDate == "", "Step 15 failed: malformed end format accepted"
+
+    # --- 6. HTTP contract: the three extracted* keys ride the response
+    http = TestClient(app)
+    http_client = MagicMock()
+    http_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "bullets": ["Analyzed Netflix content trends."],
+            "candidate_skills": [],
+            "extracted_title": "Netflix Content Analysis",
+            "extracted_start_date": "2024-09",
+            "extracted_end_date": "",
+        })
+    )
+    with patch.object(step7, "_create_nim_client", return_value=http_client):
+        ok = http.post("/api/vault/projects/ingest", json={
+            "projectType": "technical", "rawText": readme,
+        })
+    assert ok.status_code == 200, f"Step 15 failed: ingest status {ok.status_code}"
+    body = ok.json()
+    assert set(body.keys()) == {
+        "bullets", "suggestedSkills", "warnings",
+        "extractedTitle", "extractedStartDate", "extractedEndDate",
+    }, f"Step 15 failed: response contract keys: {sorted(body.keys())}"
+    assert body["extractedTitle"] == "Netflix Content Analysis", "Step 15 failed: HTTP title"
+    assert body["extractedStartDate"] == "2024-09", "Step 15 failed: HTTP YYYY-MM start"
+    assert body["extractedEndDate"] == "", "Step 15 failed: HTTP empty end date"
+
+    print(f"completion: 13/13 + 1-valid-entry-per-section → {completion_100}% (green)")
+    print(f"partial: 12/13 personal + sections → {compute_completion(partial_vault)}% · "
+          f"ghost education entry → {compute_completion(ghost_vault)}% · "
+          f"isCurrent-only → {compute_completion(flag_only)}%")
+    print(f"metadata: {result.extractedTitle!r} {result.extractedStartDate!r} → "
+          f"{result.extractedEndDate!r} · ongoing: {ongoing.extractedStartDate!r}/"
+          f"{ongoing.extractedEndDate!r}")
+    print("anti-fabrication: guessed title/dates blanked (3 discarded warnings) · "
+          "malformed formats rejected · verbatim title kept")
+    print(f"HTTP keys: {sorted(body.keys())}")
+
+
+test_step15_vault_completion_and_readme_metadata()
