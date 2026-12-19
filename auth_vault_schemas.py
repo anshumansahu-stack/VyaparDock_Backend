@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class GoogleAuthRequest(BaseModel):
@@ -128,5 +128,117 @@ class ProjectIngestResponse(BaseModel):
     suggestedSkills: List[str] = Field(
         default_factory=list,
         description="Canonical-cased skills explicitly present in the source (user accepts/merges).",
+    )
+    warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")
+
+
+class QuickCraftAutoSelectRequest(BaseModel):
+    """Body of ``POST /api/vault/quickcraft/auto-select`` (Subphase 2D).
+
+    The authenticated user's MongoDB ``master_vault`` WINS when a valid session
+    cookie is present; ``vault`` is the documented fallback (guest/offline/test
+    flows). ``currentCanvasIds`` lists vault_ids already placed on the
+    QuickCraft canvas so the section caps account for them.
+    """
+
+    jobDescription: str = Field(
+        default="",
+        description="Target job description pasted into the QuickCraft Garud modal.",
+    )
+    vault: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional Master Vault fallback (canonical master_vault shape).",
+    )
+    currentCanvasIds: List[str] = Field(
+        default_factory=list,
+        description="vault_ids already placed on the QuickCraft canvas.",
+    )
+
+
+class QuickCraftAutoSelectResponse(BaseModel):
+    """``{ selectedIds, matchSummary, warnings }`` — deterministic-validated.
+
+    ``selectedIds`` maps sectionKey -> selected vault_ids (personalDetails
+    first when available). Every id is guaranteed to exist in the user's
+    Master Vault (or be the personalDetails sentinel); caps and 1-entry
+    minimums are enforced server-side regardless of model output.
+    """
+
+    selectedIds: Dict[str, List[str]] = Field(default_factory=dict)
+    matchSummary: str = Field(default="", description="Garud's 1-2 sentence JD-fit summary.")
+    warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")
+
+
+# ---------------------------------------------------------------------------
+# Subphase 2E — per-entry granular refinement (POST /api/resume/refine-entry)
+# ---------------------------------------------------------------------------
+
+# The six refinable sections and their STRICT mode pairings. education /
+# experiences / projects only accept the three ATS depth modes; skills /
+# positionsOfResponsibility / achievements only accept enhance_oneliner.
+# Anything else (including an unknown section or mode) is rejected with HTTP
+# 422 by the Pydantic validators below.
+ENTRY_SECTION_MODES: Dict[str, tuple] = {
+    "education": ("detailed", "moderate", "brief"),
+    "experiences": ("detailed", "moderate", "brief"),
+    "projects": ("detailed", "moderate", "brief"),
+    "skills": ("enhance_oneliner",),
+    "positionsOfResponsibility": ("enhance_oneliner",),
+    "achievements": ("enhance_oneliner",),
+}
+
+
+class EntryRefineRequest(BaseModel):
+    """Body of ``POST /api/resume/refine-entry`` (Subphase 2E).
+
+    ``entry`` is the SINGLE entry object being refined, in the canonical
+    create_resume/vault item shape (e.g. ``{ jobtitle, employer, jobdescription,
+    ... }`` for experiences, ``{ category, skillList }`` for skills). Every key
+    the user did not ask to refine passes through the endpoint UNCHANGED — the
+    model may only rewrite the section's description field.
+    """
+
+    section: Literal[
+        "education",
+        "experiences",
+        "projects",
+        "skills",
+        "positionsOfResponsibility",
+        "achievements",
+    ] = Field(..., description="The resume section the entry belongs to.")
+    mode: Literal["detailed", "moderate", "brief", "enhance_oneliner"] = Field(
+        ...,
+        description="Refinement depth — strictly paired with the section (see ENTRY_SECTION_MODES).",
+    )
+    entry: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The single entry object being refined (canonical item shape).",
+    )
+
+    @model_validator(mode="after")
+    def _validate_section_mode_pairing(self) -> "EntryRefineRequest":
+        """Strict section-mode validation — a mismatch is an HTTP 422."""
+        allowed = ENTRY_SECTION_MODES.get(self.section, ())
+        if self.mode not in allowed:
+            raise ValueError(
+                f"mode '{self.mode}' is not allowed for section '{self.section}' — "
+                f"expected one of {list(allowed)}."
+            )
+        return self
+
+
+class EntryRefineResponse(BaseModel):
+    """``{ refinedEntry, warnings }`` — guardrail-validated, never auto-applied.
+
+    ``refinedEntry`` keeps EVERY original key of the input entry (dates, flags,
+    orgs, vault_ids …) unchanged; only the section's description field carries
+    the model's refined text (skills: the canonically re-cased tag list — the
+    exact skill set is preserved by construction). ``warnings`` carry the
+    zero-hallucination guardrail notes (stripped fabricated percentages,
+    flagged new metrics, stripped out-of-stack skills, bullet-count deviations).
+    """
+
+    refinedEntry: Dict[str, Any] = Field(
+        default_factory=dict, description="The refined entry (same canonical shape as the input)."
     )
     warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")

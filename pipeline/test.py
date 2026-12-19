@@ -1307,3 +1307,496 @@ def test_step12_project_ingest():
 
 
 test_step12_project_ingest()
+
+
+## Step 13: QuickCraft Garud JD Auto-Select (Subphase 2D) — vault-only selection,
+##          strict cap clamping, zero hallucination + error handling (mocked NIM)
+def test_step13_quickcraft_auto_select():
+    import os
+
+    # pipeline.* instance — the SAME module the app's vault_routes endpoint calls.
+    import pipeline.step8_quickcraftAutoSelect as step8
+    from auth_vault_schemas import QuickCraftAutoSelectRequest
+    from vault_store import sanitize_vault_payload
+
+    print("\n===== STEP 13: QUICKCRAFT GARUD JD AUTO-SELECT =====")
+
+    # Vault fixture through the REAL sanitizer (real vault_id UUIDs everywhere).
+    vault = sanitize_vault_payload({
+        "personalDetails": {
+            "firstname": "Anshuman", "lastname": "Sahu",
+            "email": "a@b.c", "currRole": "Student",
+        },
+        "education": [{"organisation": f"Uni {i}", "degree": "B.Tech"} for i in range(4)],
+        "experiences": [{"jobtitle": f"Role {i}", "employer": "Acme"} for i in range(3)],
+        "projects": [{"projecttitle": f"Proj {i}"} for i in range(4)],
+        "technicalSkills": [{"category": f"Cat {i}", "skillList": ["mysql"]} for i in range(6)],
+        "responsibilities": [{"position": f"Lead {i}"} for i in range(6)],
+        "achievements": [{"achtitle": f"Award {i}"} for i in range(6)],
+    })
+    jd = "We are hiring a data analyst intern. Python, SQL, Power BI dashboards."
+
+    def ids_of(section):
+        return [item["vault_id"] for item in vault[section]]
+
+    edu_ids, exp_ids = ids_of("education"), ids_of("experiences")
+    proj_ids, skill_ids = ids_of("projects"), ids_of("technicalSkills")
+    resp_ids, ach_ids = ids_of("responsibilities"), ids_of("achievements")
+    vault_universe = {"personalDetails"} | set(
+        edu_ids + exp_ids + proj_ids + skill_ids + resp_ids + ach_ids
+    )
+
+    # --- 1. Valid selection + zero-hallucination pruning + strict caps
+    client = MagicMock()
+    client.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "selectedIds": {
+                    # 1 hallucinated id + 5 valid ids for a cap-3 section.
+                    "education": [edu_ids[0], "hallucinated-id", edu_ids[1], edu_ids[2], edu_ids[3]],
+                    "projects": [proj_ids[0]],
+                    "technicalSkills": skill_ids,  # 6 valid ids for a cap-5 section
+                    "achievements": ach_ids[:2],
+                    "bogusSection": ["whatever"],  # unknown section → ignored
+                },
+                "matchSummary": "Strong overlap with the JD: analytics projects and SQL/BI skills.",
+            }
+        )
+    )
+    with patch.object(step8, "_create_nim_client", return_value=client):
+        result = step8.generate_quickcraft_auto_select(
+            QuickCraftAutoSelectRequest(jobDescription=jd, vault=vault), vault
+        )
+    sel = result.selectedIds
+    # personalDetails sentinel: always included first when available.
+    assert sel["personalDetails"] == ["personalDetails"], "Step 13 failed: sentinel missing"
+    # Caps + vault-only ids (zero hallucination).
+    assert sel["education"] == [edu_ids[0], edu_ids[1], edu_ids[2]], (
+        f"Step 13 failed: education selection {sel['education']}"
+    )
+    assert len(sel["technicalSkills"]) == 5, "Step 13 failed: skills cap not enforced"
+    assert sel["projects"] == [proj_ids[0]], "Step 13 failed: projects selection"
+    assert sel["achievements"] == ach_ids[:2], "Step 13 failed: achievements selection"
+    assert "bogusSection" not in sel, "Step 13 failed: unknown section echoed back"
+    # Warnings: hallucinated id pruned + both cap clamps.
+    assert any("not present in the Master Vault" in w for w in result.warnings), (
+        "Step 13 failed: hallucinated-id warning missing"
+    )
+    assert sum(1 for w in result.warnings if w.startswith("Clamped")) == 2, (
+        f"Step 13 failed: clamp warnings: {result.warnings}"
+    )
+    assert result.matchSummary.startswith("Strong overlap"), "Step 13 failed: summary passthrough"
+    # Deterministic property: EVERY returned id exists in the vault (or is the sentinel).
+    all_returned = [i for ids in sel.values() for i in ids]
+    assert set(all_returned) <= vault_universe, "Step 13 failed: non-vault id returned"
+
+    # --- 2. currentCanvasIds accounting (caps include placed) + min-1 backfill
+    client2 = MagicMock()
+    client2.chat.completions.create.return_value = _fake_completion(
+        json.dumps(
+            {
+                "selectedIds": {
+                    # edu0/edu1 already placed → only 1 free slot (edu2), edu3 clamped.
+                    "education": [edu_ids[0], edu_ids[1], edu_ids[2], edu_ids[3]],
+                    "projects": [proj_ids[1]],
+                },
+                "matchSummary": "",
+            }
+        )
+    )
+    with patch.object(step8, "_create_nim_client", return_value=client2):
+        result2 = step8.generate_quickcraft_auto_select(
+            QuickCraftAutoSelectRequest(
+                jobDescription=jd, vault=vault,
+                currentCanvasIds=[edu_ids[0], edu_ids[1]],
+            ),
+            vault,
+        )
+    sel2 = result2.selectedIds
+    assert sel2["education"] == [edu_ids[2]], (
+        f"Step 13 failed: placed-aware education selection {sel2['education']}"
+    )
+    assert sel2["personalDetails"] == ["personalDetails"], "Step 13 failed: sentinel on fresh canvas"
+    # Sections the model omitted are backfilled with the FIRST vault entry (min 1).
+    assert sel2["experiences"] == [exp_ids[0]], "Step 13 failed: experiences backfill"
+    assert sel2["responsibilities"] == [resp_ids[0]], "Step 13 failed: POR backfill"
+    assert any("deterministically" in w for w in result2.warnings), (
+        "Step 13 failed: backfill warning missing"
+    )
+    # Empty matchSummary → deterministic fallback string.
+    assert result2.matchSummary.startswith("Auto-selected"), (
+        f"Step 13 failed: summary fallback: {result2.matchSummary!r}"
+    )
+
+    # --- 3. Empty AI selection → deterministic first-entry fill for every section
+    client3 = MagicMock()
+    client3.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"selectedIds": {}, "matchSummary": ""})
+    )
+    with patch.object(step8, "_create_nim_client", return_value=client3):
+        result3 = step8.generate_quickcraft_auto_select(
+            QuickCraftAutoSelectRequest(jobDescription=jd, vault=vault), vault
+        )
+    sel3 = result3.selectedIds
+    expected3 = {
+        "personalDetails": ["personalDetails"],
+        "education": [edu_ids[0]],
+        "experiences": [exp_ids[0]],
+        "projects": [proj_ids[0]],
+        "technicalSkills": [skill_ids[0]],
+        "responsibilities": [resp_ids[0]],
+        "achievements": [ach_ids[0]],
+    }
+    assert sel3 == expected3, f"Step 13 failed: deterministic fill {sel3}"
+
+    # --- 4. HTTP contract: vault resolution, 400/502/503 mapping + 200 flow
+    http = TestClient(app)
+    url = "/api/vault/quickcraft/auto-select"
+
+    # No vault anywhere (no cookie, no body vault) → 400.
+    no_vault = http.post(url, json={"jobDescription": jd})
+    assert no_vault.status_code == 400, f"Step 13 failed: no-vault status {no_vault.status_code}"
+    assert "Master Vault" in no_vault.json().get("detail", ""), "Step 13 failed: no-vault detail"
+
+    # Body vault + empty JD → 400 (generator ValueError).
+    empty_jd = http.post(url, json={"jobDescription": "   ", "vault": vault})
+    assert empty_jd.status_code == 400, "Step 13 failed: empty JD not rejected"
+
+    # NIM key missing → 503 (house ConfigError mapping).
+    with patch.dict(os.environ, {"NVIDIA_API_KEY": ""}):
+        no_key = http.post(url, json={"jobDescription": jd, "vault": vault})
+    assert no_key.status_code == 503, f"Step 13 failed: no-key status {no_key.status_code}"
+
+    # Unparseable upstream output → 502.
+    bad_client = MagicMock()
+    bad_client.chat.completions.create.return_value = _fake_completion("not json at all")
+    with patch.object(step8, "_create_nim_client", return_value=bad_client):
+        bad_json = http.post(url, json={"jobDescription": jd, "vault": vault})
+    assert bad_json.status_code == 502, f"Step 13 failed: bad-json status {bad_json.status_code}"
+
+    # 200 flow with the body-vault fallback (no session cookie in TestClient).
+    good_client = MagicMock()
+    good_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"selectedIds": {"projects": [proj_ids[0]]}, "matchSummary": "JD-fit."})
+    )
+    with patch.object(step8, "_create_nim_client", return_value=good_client):
+        ok = http.post(url, json={"jobDescription": jd, "vault": vault})
+    assert ok.status_code == 200, f"Step 13 failed: 200-flow status {ok.status_code}: {ok.text}"
+    body = ok.json()
+    assert set(body.keys()) == {"selectedIds", "matchSummary", "warnings"}, (
+        "Step 13 failed: response contract keys"
+    )
+    # Every HTTP-returned id is vault-only, caps hold, sentinel present.
+    http_universe_ok = all(
+        set(ids) <= vault_universe for ids in body["selectedIds"].values()
+    )
+    assert http_universe_ok, "Step 13 failed: HTTP response leaked a non-vault id"
+    assert body["selectedIds"]["personalDetails"] == ["personalDetails"], (
+        "Step 13 failed: HTTP sentinel missing"
+    )
+    assert len(body["selectedIds"]["technicalSkills"]) <= 5, "Step 13 failed: HTTP skills cap"
+
+    print(f"selection (caps + pruning): education={sel['education']}")
+    print(f"canvas-aware: education={sel2['education']} experiences-backfill={sel2['experiences']}")
+    print(f"deterministic empty-AI fill: {sel3}")
+    print(f"warnings sample: {result.warnings[:2]}")
+    print(f"HTTP: no-vault={no_vault.status_code} empty-jd={empty_jd.status_code} "
+          f"no-key={no_key.status_code} bad-json={bad_json.status_code} ok={ok.status_code}")
+
+
+test_step13_quickcraft_auto_select()
+
+
+## Step 14: Subphase 2E — tag-regex audit parity + POST /api/resume/refine-entry
+##          (strict section-mode validation, passthrough merge, fabricated-metric
+##          guards, deterministic skills canonicalization + NIM error mapping)
+def test_step14_entry_refine_and_tag_audit():
+    import os
+
+    # pipeline.* instance — the SAME module the app's resume_routes endpoint calls.
+    import pipeline.step9_entryRefiner as step9
+    from auth_vault_schemas import EntryRefineRequest
+    from vault_store import sanitize_vault_payload
+
+    print("\n===== STEP 14: ENTRY REFINER + TAG REGEX AUDIT =====")
+
+    # --- 1. Tag regex & canonical edge cases (JS/Python parity audit)
+    edge_symbols = step6._split_skill_fragments(
+        "C++, C#, .NET, Node.js, Next.js, Vue.js, Scikit-learn, CI/CD, "
+        "Power BI, MySQL, PostgreSQL, MongoDB, FastAPI"
+    )
+    assert edge_symbols == [
+        "C++", "C#", ".NET", "Node.js", "Next.js", "Vue.js", "Scikit-learn",
+        "CI/CD", "Power BI", "MySQL", "PostgreSQL", "MongoDB", "FastAPI",
+    ], f"Step 14 failed: edge-case tech symbols mangled: {edge_symbols}"
+    # Underscore is a DISALLOWED separator (Subphase 2E audit fix — the frontend
+    # isValidTag rejects it, so the backend must split it too).
+    assert step6._split_skill_fragments("front_end") == ["front", "end"], (
+        "Step 14 failed: underscore not split (JS parity)"
+    )
+    # Parentheses + pipes split; dots/unpadded slashes stay intact.
+    assert step6._split_skill_fragments("python (backend)") == ["python", "backend"], (
+        "Step 14 failed: parenthesis split"
+    )
+    assert step6._split_skill_fragments("react|redux") == ["react", "redux"], (
+        "Step 14 failed: pipe split"
+    )
+    assert step6._split_skill_fragments("C++/Java") == ["C++/Java"], (
+        "Step 14 failed: unpadded slash compound split"
+    )
+    # ≤25-char rule: over-long compounds compress on whitespace; unsplittable
+    # over-long words are dropped.
+    assert step6._split_skill_fragments("Machine Learning Toolkit Suite 2024") == [
+        "Machine", "Learning", "Toolkit", "Suite", "2024",
+    ], "Step 14 failed: ≤25-char whitespace compression"
+    assert step6._split_skill_fragments("SuperLongAnalyticsToolSuiteForVisionX") == [], (
+        "Step 14 failed: unsplittable >25-char tag survived"
+    )
+    # Canonical dictionary overrides + first-letter fallback capitalization.
+    for raw_tag, canonical in (
+        ("mysql", "MySQL"), ("powerbi", "Power BI"), ("nodejs", "Node.js"),
+        ("c++", "C++"), ("c#", "C#"), (".net", ".NET"), ("ci/cd", "CI/CD"),
+        ("scikit-learn", "Scikit-learn"), ("postgresql", "PostgreSQL"),
+        ("mongodb", "MongoDB"), ("fastapi", "FastAPI"),
+        ("fastAPI", "FastAPI"), ("myCustomTool", "MyCustomTool"),
+    ):
+        assert step6._capitalize_skill(raw_tag) == canonical, (
+            f"Step 14 failed: _capitalize_skill({raw_tag!r}) -> "
+            f"{step6._capitalize_skill(raw_tag)!r}"
+        )
+    # Vault sanitizer parity (canonicalTags.json casing + underscore split).
+    vault_tags = sanitize_vault_payload({
+        "technicalSkills": [{
+            "category": "Languages",
+            "skillList": ["node.js", "powerbi", "c++", "c#", ".net", "ci/cd", "front_end"],
+        }],
+    })["technicalSkills"][0]["skillList"]
+    assert vault_tags == ["Node.js", "Power BI", "C++", "C#", ".NET", "CI/CD", "Front", "End"], (
+        f"Step 14 failed: vault skillList parity: {vault_tags}"
+    )
+    # AI-draft sanitizer parity (compound split + case-insensitive dedupe).
+    draft_parity, _, _ = sanitize_resume_draft({
+        "projects": [{
+            "projecttitle": "P",
+            "skillstack": ["python, java", "fastAPI", "FASTAPI", "react&redux"],
+        }],
+        "technicalskills": [{"category": "L", "skillList": ["mysql", "FASTAPI", "fastapi"]}],
+    })
+    assert draft_parity["projects"][0]["skillstack"] == [
+        "Python", "Java", "FastAPI", "React", "Redux",
+    ], f"Step 14 failed: draft skillstack parity: {draft_parity['projects'][0]['skillstack']}"
+    assert draft_parity["technicalskills"][0]["skillList"] == ["MySQL", "FastAPI"], (
+        f"Step 14 failed: draft skillList parity: {draft_parity['technicalskills'][0]['skillList']}"
+    )
+
+    # --- 2. Strict section-mode validation → HTTP 422 (Pydantic pairing)
+    try:
+        EntryRefineRequest(section="skills", mode="detailed", entry={})
+        raise AssertionError("Step 14 failed: skills+detailed pairing not rejected")
+    except ValidationError:
+        pass
+    try:
+        EntryRefineRequest(section="education", mode="enhance_oneliner", entry={})
+        raise AssertionError("Step 14 failed: education+enhance_oneliner pairing not rejected")
+    except ValidationError:
+        pass
+
+    http = TestClient(app)
+    url = "/api/resume/refine-entry"
+    for section, mode in (
+        ("education", "enhance_oneliner"),
+        ("experiences", "spicy"),  # unknown mode → Literal 422
+        ("skills", "detailed"),
+        ("positionsOfResponsibility", "brief"),
+        ("achievements", "moderate"),
+        ("banana", "brief"),  # unknown section → Literal 422
+    ):
+        bad = http.post(url, json={"section": section, "mode": mode, "entry": {"organisation": "MIT"}})
+        assert bad.status_code == 422, (
+            f"Step 14 failed: {section}+{mode} not 422 (got {bad.status_code})"
+        )
+
+    # --- 3. Empty entry → 400
+    empty = http.post(url, json={"section": "experiences", "mode": "detailed", "entry": {}})
+    assert empty.status_code == 400, f"Step 14 failed: empty entry status {empty.status_code}"
+    blank = http.post(url, json={"section": "projects", "mode": "brief", "entry": {"projecttitle": "   "}})
+    assert blank.status_code == 400, "Step 14 failed: blank entry not rejected"
+    empty_skills = http.post(url, json={
+        "section": "skills", "mode": "enhance_oneliner",
+        "entry": {"category": "L", "skillList": []},
+    })
+    assert empty_skills.status_code == 400, "Step 14 failed: empty skills entry not rejected"
+
+    # --- 4. NIM error mapping: 503 (no key) / 502 (unparseable output)
+    projects_entry = {
+        "projecttitle": "P",
+        "projectdescription": "Built an ETL pipeline.",
+        "skillstack": ["Python", "MySQL"],
+    }
+    with patch.dict(os.environ, {"NVIDIA_API_KEY": ""}):
+        no_key = http.post(url, json={"section": "projects", "mode": "brief", "entry": projects_entry})
+    assert no_key.status_code == 503, f"Step 14 failed: no-key status {no_key.status_code}"
+    bad_client = MagicMock()
+    bad_client.chat.completions.create.return_value = _fake_completion("not json at all")
+    with patch.object(step9, "_create_nim_client", return_value=bad_client):
+        bad_json = http.post(url, json={"section": "projects", "mode": "brief", "entry": projects_entry})
+    assert bad_json.status_code == 502, f"Step 14 failed: bad-json status {bad_json.status_code}"
+
+    # --- 5. Experiences (detailed): passthrough merge + fabricated-percent strip
+    good_client = MagicMock()
+    good_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "refinedEntry": {
+                "jobtitle": "HACKED TITLE",  # must be IGNORED — passthrough wins
+                "jobdescription": (
+                    "– Led the data platform migration end to end.\n"
+                    "– Improved customer retention by 42%.\n"
+                    "– Automated 12 pipelines with Python."
+                ),
+            }
+        })
+    )
+    exp_entry = {
+        "jobtitle": "Data Engineer", "employer": "Acme", "startDate": "2024-01-01",
+        "endDate": "Present", "isCurrent": True,
+        "jobdescription": "Led data platform migration. Automated pipelines with Python. Improved retention.",
+    }
+    with patch.object(step9, "_create_nim_client", return_value=good_client):
+        ok = http.post(url, json={"section": "experiences", "mode": "detailed", "entry": exp_entry})
+    assert ok.status_code == 200, f"Step 14 failed: experiences status {ok.status_code}: {ok.text}"
+    body = ok.json()
+    assert set(body.keys()) == {"refinedEntry", "warnings"}, "Step 14 failed: response keys"
+    refined = body["refinedEntry"]
+    assert refined["jobtitle"] == "Data Engineer", "Step 14 failed: model renamed the jobtitle"
+    assert refined["employer"] == "Acme" and refined["endDate"] == "Present", (
+        "Step 14 failed: passthrough keys altered"
+    )
+    assert "42" not in refined["jobdescription"], (
+        f"Step 14 failed: fabricated percent survived: {refined['jobdescription']}"
+    )
+    assert any("42%" in w for w in body["warnings"]), "Step 14 failed: percent-strip warning missing"
+    assert any("'12'" in w for w in body["warnings"]), "Step 14 failed: new-metric warning missing"
+    assert "Python" in refined["jobdescription"], "Step 14 failed: existing tech term lost"
+
+    # --- 6. Projects (moderate): skill-stack preservation (out-of-stack stripped)
+    proj_client = MagicMock()
+    proj_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "refinedEntry": {
+                "projectdescription": "– Built an ETL pipeline with Python.",
+                "skillstack": ["Python", "MySQL", "Kubernetes"],  # Kubernetes ∉ original
+            }
+        })
+    )
+    with patch.object(step9, "_create_nim_client", return_value=proj_client):
+        proj_ok = http.post(url, json={"section": "projects", "mode": "moderate", "entry": projects_entry})
+    assert proj_ok.status_code == 200, f"Step 14 failed: projects status {proj_ok.status_code}"
+    proj_body = proj_ok.json()
+    assert proj_body["refinedEntry"]["skillstack"] == ["Python", "MySQL"], (
+        f"Step 14 failed: skill-stack guard: {proj_body['refinedEntry']['skillstack']}"
+    )
+    assert any("Kubernetes" in w for w in proj_body["warnings"]), (
+        "Step 14 failed: out-of-stack skill warning missing"
+    )
+
+    # --- 7. Education (detailed): edudescription refined, facts untouched
+    edu_client = MagicMock()
+    edu_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "refinedEntry": {
+                "organisation": "HACKED UNI",
+                "edudescription": "– Completed a B.Tech with CGPA 8.5 at IIT.",
+            }
+        })
+    )
+    edu_entry = {
+        "organisation": "IIT", "degree": "B.Tech", "studyboard": "CBSE", "cgpa": "8.5",
+        "startDate": "2019-01-01", "endDate": "2023-01-01", "edudescription": "",
+    }
+    with patch.object(step9, "_create_nim_client", return_value=edu_client):
+        edu_ok = http.post(url, json={"section": "education", "mode": "detailed", "entry": edu_entry})
+    assert edu_ok.status_code == 200, f"Step 14 failed: education status {edu_ok.status_code}"
+    edu_body = edu_ok.json()
+    assert edu_body["refinedEntry"]["organisation"] == "IIT", "Step 14 failed: education passthrough broken"
+    assert edu_body["refinedEntry"]["cgpa"] == "8.5"
+    assert edu_body["refinedEntry"]["edudescription"].startswith("– Completed a B.Tech"), (
+        "Step 14 failed: education description not refined"
+    )
+    # "8.5" IS in the entry facts → no fabricated-metric warning for it.
+    assert not any("8.5" in w for w in edu_body["warnings"]), "Step 14 failed: false metric warning"
+
+    # --- 8. PoR + Achievements (enhance_oneliner): descriptions refined
+    por_client = MagicMock()
+    por_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {"posdescription": "– Spearheaded the analytics guild across 4 squads."}})
+    )
+    por_entry = {"position": "Tech Lead", "organisation": "Acme", "posdescription": "Led the analytics guild across four squads."}
+    with patch.object(step9, "_create_nim_client", return_value=por_client):
+        por_ok = http.post(url, json={"section": "positionsOfResponsibility", "mode": "enhance_oneliner", "entry": por_entry})
+    assert por_ok.status_code == 200, f"Step 14 failed: PoR status {por_ok.status_code}"
+    assert por_ok.json()["refinedEntry"]["position"] == "Tech Lead"
+    assert por_ok.json()["refinedEntry"]["posdescription"].startswith("– Spearheaded")
+    # "4" is NOT in the original entry (it says "four") → flagged as a new metric.
+    assert any("'4'" in w for w in por_ok.json()["warnings"]), "Step 14 failed: PoR metric flag missing"
+
+    ach_client = MagicMock()
+    ach_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {"achdesc": "– Won the national hackathon finals."}})
+    )
+    ach_entry = {"achtitle": "Hackathon Winner", "achdesc": "Won the national hackathon."}
+    with patch.object(step9, "_create_nim_client", return_value=ach_client):
+        ach_ok = http.post(url, json={"section": "achievements", "mode": "enhance_oneliner", "entry": ach_entry})
+    assert ach_ok.status_code == 200, f"Step 14 failed: achievements status {ach_ok.status_code}"
+    assert ach_ok.json()["refinedEntry"]["achtitle"] == "Hackathon Winner"
+    assert ach_ok.json()["refinedEntry"]["achdesc"].startswith("– Won the national")
+
+    # --- 9. Skills (enhance_oneliner): DETERMINISTIC — NIM is never called
+    with patch.object(step9, "_create_nim_client", side_effect=AssertionError("skills refine must never call NIM")):
+        skills_ok = http.post(url, json={
+            "section": "skills", "mode": "enhance_oneliner",
+            "entry": {"category": "Languages", "skillList": ["mysql", "nodejs", "FASTAPI", "power bi"]},
+        })
+    assert skills_ok.status_code == 200, f"Step 14 failed: skills status {skills_ok.status_code}: {skills_ok.text}"
+    skills_refined = skills_ok.json()["refinedEntry"]
+    assert skills_refined["skillList"] == ["MySQL", "Node.js", "FastAPI", "Power BI"], (
+        f"Step 14 failed: skills canonicalization: {skills_refined['skillList']}"
+    )
+    assert skills_refined["category"] == "Languages", "Step 14 failed: skills category altered"
+    assert len(skills_refined["skillList"]) == 4, "Step 14 failed: skills set not preserved"
+
+    # --- 10. Graceful degradation: no refined text → entry kept + warning;
+    #         bullet-count deviation → soft warning.
+    empty_text_client = MagicMock()
+    empty_text_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {}})
+    )
+    with patch.object(step9, "_create_nim_client", return_value=empty_text_client):
+        kept = http.post(url, json={"section": "experiences", "mode": "brief", "entry": exp_entry})
+    assert kept.status_code == 200, "Step 14 failed: empty-refined-text status"
+    assert kept.json()["refinedEntry"]["jobdescription"] == exp_entry["jobdescription"], (
+        "Step 14 failed: entry not preserved on empty refined text"
+    )
+    assert any("no refined text" in w for w in kept.json()["warnings"]), (
+        "Step 14 failed: empty-refined-text warning missing"
+    )
+    one_bullet_client = MagicMock()
+    one_bullet_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {"jobdescription": "– Led the migration."}})
+    )
+    with patch.object(step9, "_create_nim_client", return_value=one_bullet_client):
+        thin = http.post(url, json={"section": "experiences", "mode": "detailed", "entry": exp_entry})
+    assert any("contract is 3-4" in w for w in thin.json()["warnings"]), (
+        f"Step 14 failed: bullet-count warning missing: {thin.json()['warnings']}"
+    )
+
+    print("tag audit: edge symbols intact | underscore split | vault+draft parity OK")
+    print(f"validation: 422 pairings + 400 empty + 503/502 NIM mapping OK "
+          f"({empty.status_code}/{blank.status_code}/{empty_skills.status_code}/"
+          f"{no_key.status_code}/{bad_json.status_code})")
+    print(f"experiences refined: {refined['jobdescription']!r}")
+    print(f"projects skill-stack guard: {proj_body['refinedEntry']['skillstack']}")
+    print(f"skills deterministic: {skills_refined['skillList']}")
+    print(f"warnings sample: {body['warnings'][:2]}")
+
+
+test_step14_entry_refine_and_tag_audit()

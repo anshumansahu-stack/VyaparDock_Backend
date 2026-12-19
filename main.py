@@ -20,6 +20,25 @@ Vault (``GET/PUT /api/vault``) — see ``auth_routes.py``, ``vault_routes.py``,
 
 from __future__ import annotations
 
+# --- Import robustness: anchor sys.path to THIS file's directory -------------
+# `uvicorn main:app` resolves `main` through sys.path (the launch CWD by
+# default). When the app is started from OUTSIDE VyaparDock_Backend/ (e.g.
+# `uvicorn VyaparDock_Backend.main:app` from the monorepo root, or an IDE run
+# config with a different CWD), the bare sibling imports below (auth_routes,
+# vault_routes, resume_routes, pipeline.*) would fail with "Error loading ASGI
+# app. Could not import module". Inserting the backend root HERE — before any
+# router/pipeline import — makes every launch form resolve the identical
+# modules regardless of CWD (same pattern pipeline/test.py already uses).
+# NOTE: a plain `uvicorn main:app` from a foreign CWD still needs `--app-dir`
+# or a `cd` into this directory — uvicorn must locate main.py itself before
+# any code in this file can run.
+import sys
+from pathlib import Path
+
+_BACKEND_ROOT = Path(__file__).resolve().parent
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
 # --- Subphase 2B hotfix: .env loading order ---------------------------------
 # Load VyaparDock_Backend/.env with an EXPLICIT path anchored to THIS file, at
 # the very top of main.py — before any router/pipeline import or module-level
@@ -29,11 +48,9 @@ from __future__ import annotations
 # of the process CWD (e.g. `uvicorn main:app` started without --env-file).
 # python-dotenv never overrides variables already present in the real process
 # environment, so real env vars / CI secrets always win.
-from pathlib import Path
-
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parent / ".env")
+load_dotenv(_BACKEND_ROOT / ".env")
 
 import os
 import re
@@ -65,6 +82,7 @@ from contextlib import asynccontextmanager
 
 from auth_routes import router as auth_router
 from database import close_database, ensure_indexes
+from resume_routes import router as resume_router
 from vault_routes import router as vault_router
 
 _MAX_PDF_BYTES = 5 * 1024 * 1024
@@ -153,8 +171,10 @@ app.add_middleware(
 )  # Wraps every response with headers that tell the browser which sites may call this API.
 
 # Subphase 2B — Google OAuth auth surface + MongoDB Master Profile Vault.
+# Subphase 2E — per-entry granular resume refinement (POST /api/resume/refine-entry).
 app.include_router(auth_router)
 app.include_router(vault_router)
+app.include_router(resume_router)
 
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])

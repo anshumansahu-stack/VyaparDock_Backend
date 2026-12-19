@@ -14,20 +14,27 @@ from __future__ import annotations
 import re
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
-from auth_session import get_current_user
+from auth_session import get_current_user, read_session_token
 from auth_vault_schemas import (
     ProjectIngestRequest,
     ProjectIngestResponse,
+    QuickCraftAutoSelectRequest,
+    QuickCraftAutoSelectResponse,
     VaultPayload,
     VaultResponse,
 )
+from database import get_database
 from pipeline.step6_resumeGenerator import (
     ResumeGeneratorConfigError,
     ResumeGeneratorUpstreamError,
 )
 from pipeline.step7_projectIngest import generate_project_ingest
+from pipeline.step8_quickcraftAutoSelect import (
+    QUICKCRAFT_VAULT_SECTIONS,
+    generate_quickcraft_auto_select,
+)
 from vault_store import (
     compute_completion,
     completion_band,
@@ -84,6 +91,68 @@ async def ingest_project(request: ProjectIngestRequest) -> ProjectIngestResponse
         )
     try:
         return generate_project_ingest(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ResumeGeneratorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ResumeGeneratorUpstreamError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+async def _resolve_quickcraft_vault(
+    body: QuickCraftAutoSelectRequest, request: Request
+) -> Dict[str, Any] | None:
+    """Resolve the Master Vault for QuickCraft auto-select.
+
+    Order (Subphase 2D contract): the AUTHENTICATED user's MongoDB
+    master_vault wins when a valid session cookie is present; the request-body
+    ``vault`` is the documented fallback (guest/offline/test flows). Returns
+    None when neither resolves.
+    """
+    payload = read_session_token(request)
+    if payload and payload.get("sub"):
+        database = get_database()
+        if database is not None:
+            doc = await database.master_vault.find_one(
+                {"user_id": payload["sub"]}, {"_id": 0}
+            )
+            if isinstance(doc, dict):
+                return {
+                    key: doc[key]
+                    for key in QUICKCRAFT_VAULT_SECTIONS
+                    if key in doc
+                }
+    body_vault = body.vault
+    if isinstance(body_vault, dict) and body_vault:
+        return body_vault
+    return None
+
+
+@router.post("/api/vault/quickcraft/auto-select", response_model=QuickCraftAutoSelectResponse)
+async def quickcraft_auto_select(
+    body: QuickCraftAutoSelectRequest, request: Request
+) -> QuickCraftAutoSelectResponse:
+    """Subphase 2D — Garud JD auto-select for the QuickCraft canvas.
+
+    Reads the user's Master Vault (session-cookie MongoDB doc preferred, body
+    ``vault`` as fallback), asks Garud for the highest-relevance vault_ids per
+    section and returns DETERMINISTICALLY VALIDATED selections:
+    ``{ selectedIds, matchSummary, warnings }``. Caps account for
+    ``currentCanvasIds``; unknown ids are pruned; 1-entry minimums are
+    backfilled. Error mapping mirrors the house pattern: 400 (no vault /
+    empty JD), 503 (NIM unconfigured), 502 (unparseable upstream).
+    """
+    vault = await _resolve_quickcraft_vault(body, request)
+    if vault is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "No Master Vault available — sign in with Google (session cookie) "
+                "or include the `vault` object in the request body."
+            ),
+        )
+    try:
+        return generate_quickcraft_auto_select(body, vault)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ResumeGeneratorConfigError as exc:

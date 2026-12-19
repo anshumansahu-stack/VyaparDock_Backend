@@ -192,7 +192,14 @@ _PRESENT_WORDS = frozenset(
 _PHONE_RE = re.compile(r"^\+?[0-9\s\-]{10,15}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Mirrors the frontend rule ^[\p{L}0-9\s+#./-]+$ (letters/digits/space/#/+/./-).
-_SKILL_BAD_CHARS_RE = re.compile(r"[^\w\s#./+-]", re.UNICODE)
+# Subphase 2E tag audit: `\w` would also KEEP the UNDERSCORE (a \w member), but
+# the frontend regex rejects it — so `_` is explicitly treated as a disallowed
+# separator here too ("front_end" splits into "front" + "end"), keeping the
+# Python and JS sanitizers aligned on every input the builder can actually
+# store. (Known benign residual: non-ASCII digit characters — e.g. Arabic-Indic
+# numerals — are \w members here but outside the frontend's ASCII [0-9]; they
+# never occur in canonical skill tags and the frontend re-validates on entry.)
+_SKILL_BAD_CHARS_RE = re.compile(r"(?:_|[^\w\s#./+-])", re.UNICODE)
 # Padded " / " compounds (e.g. "react / redux") are invalid compound
 # separators and ARE split — unlike unpadded slashes, which stay valid tag
 # characters so tech terms like "C++/Java" are never erroneously split.
