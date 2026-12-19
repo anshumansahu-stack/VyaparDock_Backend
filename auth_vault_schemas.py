@@ -262,3 +262,132 @@ class EntryRefineResponse(BaseModel):
         default_factory=dict, description="The refined entry (same canonical shape as the input)."
     )
     warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")
+
+
+# ---------------------------------------------------------------------------
+# FINAL v2 — Master Vault 10-slot artifact buckets
+# (savedJDs / savedResumes / savedCoverLetters — newest-first, max 10 each)
+# ---------------------------------------------------------------------------
+
+
+class SavedJDItem(BaseModel):
+    """One stored job description (savedJDs bucket — newest first, max 10).
+
+    Identical normalized JD text bumps the existing entry (stable ``id``) to
+    the top instead of duplicating; ``title``/``company`` are auto-derived
+    from the JD's first line when the saver omits them.
+    """
+
+    id: str = Field(..., description="Stable artifact UUID (bump-to-top keeps it).")
+    title: str = Field(default="", description="Role/company preview title.")
+    company: str = Field(default="", description="Company preview (\"\" when not derivable).")
+    text: str = Field(default="", description="The full JD text.")
+    updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/bump.")
+
+
+class SavedResumeItem(BaseModel):
+    """One stored tailored create_resume JSON snapshot (savedResumes — newest first, max 10).
+
+    Re-saving the same ``label`` (or posting an explicit ``id``) refreshes the
+    snapshot in place instead of duplicating it.
+    """
+
+    id: str = Field(..., description="Stable artifact UUID.")
+    label: str = Field(default="", description="Human label shown in Resume Storage.")
+    template: str = Field(default="classic", description="The saved template id (classic/modern/minimal).")
+    resumeData: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The tailored create_resume JSON snapshot (19-key draft, imageUrl included when present).",
+    )
+    updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/update.")
+
+
+class SavedCoverLetterItem(BaseModel):
+    """One stored cover letter (savedCoverLetters — newest first, max 10).
+
+    The schema + endpoints are live while the frontend UI shows
+    "Under Construction — Coming Soon".
+    """
+
+    id: str = Field(..., description="Stable artifact UUID.")
+    title: str = Field(default="", description="Cover letter title.")
+    company: str = Field(default="", description="Target company.")
+    role: str = Field(default="", description="Target role.")
+    content: str = Field(default="", description="The full cover letter text.")
+    updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/update.")
+
+
+class SaveJDRequest(BaseModel):
+    """Body of ``POST /api/vault/artifacts/jd`` — save or bump a JD."""
+
+    text: str = Field(default="", description="Full JD text (required — 400 when blank).")
+    title: str = Field(
+        default="",
+        description="Optional title — auto-derived from the first JD line when omitted.",
+    )
+    company: str = Field(
+        default="",
+        description="Optional company — auto-derived from the first JD line when omitted.",
+    )
+
+
+class SaveJDResponse(BaseModel):
+    """``{ savedJDs }`` — the updated bucket (newest first, max 10)."""
+
+    savedJDs: List[SavedJDItem] = Field(default_factory=list)
+
+
+class SaveResumeRequest(BaseModel):
+    """Body of ``POST /api/vault/artifacts/resume`` — save or update a snapshot."""
+
+    label: str = Field(
+        default="",
+        description="Optional label — a deterministic timestamp fallback is minted when omitted.",
+    )
+    template: str = Field(default="classic", description="Template id stored with the snapshot.")
+    resumeData: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The tailored create_resume JSON snapshot (required — 400 when empty).",
+    )
+    id: str = Field(
+        default="",
+        description="Optional explicit update target — an existing artifact with this id is refreshed in place.",
+    )
+
+
+class SaveResumeResponse(BaseModel):
+    """``{ savedResumes }`` — the updated bucket (newest first, max 10)."""
+
+    savedResumes: List[SavedResumeItem] = Field(default_factory=list)
+
+
+class SaveCoverLetterRequest(BaseModel):
+    """Body of ``POST /api/vault/artifacts/cover-letter`` — save or update a letter."""
+
+    title: str = Field(default="", description="Cover letter title.")
+    company: str = Field(default="", description="Target company.")
+    role: str = Field(default="", description="Target role.")
+    content: str = Field(default="", description="Full cover letter text (required — 400 when blank).")
+    id: str = Field(default="", description="Optional explicit update target.")
+
+
+class SaveCoverLetterResponse(BaseModel):
+    """``{ savedCoverLetters }`` — the updated bucket (newest first, max 10)."""
+
+    savedCoverLetters: List[SavedCoverLetterItem] = Field(default_factory=list)
+
+
+class DeleteArtifactResponse(BaseModel):
+    """``DELETE /api/vault/artifacts/{bucket}/{item_id}`` result.
+
+    ``bucket`` echoes the normalized bucket slug ('jd' | 'resume' |
+    'cover-letter'); ONLY the matching list key is populated (the other two
+    stay empty) so callers pick the updated list by bucket.
+    """
+
+    bucket: str = Field(..., description="Normalized bucket slug: 'jd' | 'resume' | 'cover-letter'.")
+    deletedId: str = Field(default="", description="The removed artifact id.")
+    deleted: bool = Field(default=False, description="True — a 404 fires when nothing matched.")
+    savedJDs: List[SavedJDItem] = Field(default_factory=list)
+    savedResumes: List[SavedResumeItem] = Field(default_factory=list)
+    savedCoverLetters: List[SavedCoverLetterItem] = Field(default_factory=list)

@@ -2032,3 +2032,329 @@ def test_step15_vault_completion_and_readme_metadata():
 
 
 test_step15_vault_completion_and_readme_metadata()
+
+
+## Step 16: FINAL v2 — Master Vault 10-slot artifact buckets (savedJDs /
+##          savedResumes / savedCoverLetters): dedup bump-to-top, deterministic
+##          [:10] FIFO caps, deletion by id, completion-percentage invariance
+##          + the full authenticated HTTP contract (fake MongoDB, Step 11 pattern)
+def test_step16_vault_artifact_buckets():
+    import copy
+    import uuid
+    from unittest.mock import AsyncMock
+
+    import auth_routes
+    import auth_session
+    import vault_store
+    from auth_session import PERSONAL_DETAILS_KEYS
+    from vault_store import (
+        compute_completion,
+        delete_artifact_item,
+        derive_jd_title_company,
+        sanitize_artifact_buckets,
+        sanitize_vault_payload,
+        upsert_saved_jd,
+        upsert_saved_resume,
+    )
+
+    print("\n===== STEP 16: MASTER VAULT ARTIFACT BUCKETS (JD / RESUME / COVER LETTER) =====")
+
+    # --- 1. Pure helper contracts (no DB)
+    # 1a. Title/company derivation from the first line (deterministic, never invents).
+    assert derive_jd_title_company("## Senior Data Analyst — Acme Corp\nWe are hiring…") == (
+        "Senior Data Analyst", "Acme Corp"
+    ), "Step 16 failed: em-dash derivation"
+    assert derive_jd_title_company("Backend Engineer at Globex Inc.\nRemote role.") == (
+        "Backend Engineer", "Globex Inc."
+    ), "Step 16 failed: 'at' derivation"
+    assert derive_jd_title_company("Data Analyst") == ("Data Analyst", ""), (
+        "Step 16 failed: separator-less first line"
+    )
+    assert derive_jd_title_company("") == ("", ""), "Step 16 failed: empty text"
+
+    # 1b. JD dedup + bump-to-top with a STABLE id + FIFO cap.
+    items = []
+    items = upsert_saved_jd(items, "JD one text", "One", "Alpha")
+    items = upsert_saved_jd(items, "JD two text", "Two", "Beta")
+    first_jd_id = items[1]["id"]
+    assert len(items) == 2 and items[0]["title"] == "Two", "Step 16 failed: newest-first order"
+    bumped = upsert_saved_jd(items, "  jd ONE   TEXT ", "", "")
+    assert len(bumped) == 2 and bumped[0]["id"] == first_jd_id, (
+        "Step 16 failed: duplicate JD created / bump lost the stable id"
+    )
+    assert bumped[0]["title"] == "One" and bumped[0]["company"] == "Alpha", (
+        "Step 16 failed: bump overwrote title/company that were not re-provided"
+    )
+    fifo = []
+    for i in range(11):
+        fifo = upsert_saved_jd(fifo, f"JD number {i}", f"Title {i}", "")
+    assert len(fifo) == 10, f"Step 16 failed: JD FIFO cap {len(fifo)} != 10"
+    assert fifo[0]["title"] == "Title 10", "Step 16 failed: newest JD not at the front"
+    assert all(item["title"] != "Title 0" for item in fifo), "Step 16 failed: oldest JD not dropped"
+
+    # 1c. Resume save-or-update (case-insensitive label match) + FIFO cap.
+    resumes = upsert_saved_resume([], "CV Alpha", "modern", {"firstname": "A"})
+    resumes = upsert_saved_resume(resumes, "cv ALPHA", "classic", {"firstname": "B"})
+    assert len(resumes) == 1 and resumes[0]["template"] == "classic", (
+        "Step 16 failed: label-match resume update"
+    )
+    assert resumes[0]["resumeData"]["firstname"] == "B", "Step 16 failed: resumeData not refreshed"
+    for i in range(11):
+        resumes = upsert_saved_resume(resumes, f"CV {i}", "classic", {"n": i})
+    assert len(resumes) == 10 and resumes[0]["label"] == "CV 10", (
+        "Step 16 failed: resume FIFO cap/order"
+    )
+
+    # 1d. Deletion by item id.
+    remaining, deleted = delete_artifact_item(resumes, resumes[0]["id"])
+    assert deleted and len(remaining) == 9, "Step 16 failed: delete by id"
+    _, deleted_again = delete_artifact_item(remaining, "no-such-id")
+    assert not deleted_again and len(remaining) == 9, "Step 16 failed: unknown-id delete"
+
+    # 1e. sanitize_artifact_buckets: deterministic [:10] cap + strict shapes.
+    buckets = sanitize_artifact_buckets({
+        "savedJDs": [{"id": "not-a-uuid", "text": "x", "bogus": 1}] * 12,
+        "savedResumes": [{"label": "L", "template": "", "resumeData": "not-a-dict"}],
+        "savedCoverLetters": "not-a-list",
+    })
+    assert len(buckets["savedJDs"]) == 10, "Step 16 failed: bucket cap"
+    assert "bogus" not in buckets["savedJDs"][0], "Step 16 failed: unknown keys kept"
+    uuid.UUID(buckets["savedJDs"][0]["id"])  # valid UUID minted for the invalid id
+    assert buckets["savedResumes"][0]["template"] == "classic", "Step 16 failed: template default"
+    assert buckets["savedResumes"][0]["resumeData"] == {}, "Step 16 failed: resumeData dict guard"
+    assert buckets["savedCoverLetters"] == [], "Step 16 failed: non-list bucket guard"
+
+    # 1f. Completion + 7-section contract INVARIANCE (buckets never leak in).
+    full_profile = sanitize_vault_payload({
+        "personalDetails": {key: f"value-{i}" for i, key in enumerate(PERSONAL_DETAILS_KEYS)},
+        "education": [{"organisation": "IIT"}],
+        "experiences": [{"jobtitle": "SWE"}],
+        "projects": [{"projecttitle": "P"}],
+        "technicalSkills": [{"category": "L", "skillList": ["python"]}],
+        "responsibilities": [{"position": "Lead"}],
+        "achievements": [{"achtitle": "A"}],
+    })
+    assert set(full_profile.keys()) == {
+        "personalDetails", "education", "experiences", "projects",
+        "technicalSkills", "responsibilities", "achievements",
+    }, "Step 16 failed: sanitize_vault_payload contract changed"
+    assert compute_completion(full_profile) == 100, "Step 16 failed: full profile != 100%"
+    with_buckets = {**full_profile, **sanitize_artifact_buckets(buckets)}
+    assert compute_completion(with_buckets) == 100, (
+        "Step 16 failed: artifact buckets changed the completion percentage"
+    )
+
+    # --- 2. HTTP contract (fake MongoDB + mocked Google verify — Step 11 pattern)
+    google_payload = {
+        "sub": "google-sub-ada-artifacts", "email": "ada@example.com",
+        "given_name": "Ada", "family_name": "Lovelace", "name": "Ada Lovelace", "picture": "",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        fake_doc_store[uid] = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        return MagicMock(modified_count=1)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+
+    client = TestClient(app)
+
+    # Unauthenticated contract: 401 on every artifact endpoint (no cookie).
+    assert client.post("/api/vault/artifacts/jd", json={"text": "x"}).status_code == 401, (
+        "Step 16 failed: unauthenticated JD save not 401"
+    )
+    assert client.post("/api/vault/artifacts/resume", json={"resumeData": {"a": 1}}).status_code == 401, (
+        "Step 16 failed: unauthenticated resume save not 401"
+    )
+    assert client.delete("/api/vault/artifacts/jd/whatever").status_code == 401, (
+        "Step 16 failed: unauthenticated delete not 401"
+    )
+
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login = client.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login.status_code == 200, f"Step 16 failed: login {login.status_code}: {login.text}"
+
+        # 2a. JD save (explicit title/company) + auto-derivation when omitted.
+        jd_url = "/api/vault/artifacts/jd"
+        saved = client.post(jd_url, json={
+            "text": "Senior Data Analyst — Acme Corp\nPython + SQL role.",
+            "title": "Senior Data Analyst", "company": "Acme Corp",
+        })
+        assert saved.status_code == 200, f"Step 16 failed: JD save {saved.status_code}: {saved.text}"
+        jds = saved.json()["savedJDs"]
+        assert len(jds) == 1 and jds[0]["title"] == "Senior Data Analyst" and jds[0]["company"] == "Acme Corp", (
+            "Step 16 failed: JD save shape"
+        )
+        first_jd_id = jds[0]["id"]
+
+        derived = client.post(jd_url, json={"text": "## Backend Engineer at Globex Inc.\nRemote."})
+        assert derived.status_code == 200, f"Step 16 failed: derived JD save {derived.status_code}"
+        derived_jds = derived.json()["savedJDs"]
+        assert len(derived_jds) == 2, "Step 16 failed: second JD not appended"
+        assert derived_jds[0]["title"] == "Backend Engineer" and derived_jds[0]["company"] == "Globex Inc.", (
+            f"Step 16 failed: auto-derived title/company: {derived_jds[0]}"
+        )
+
+        # 2b. Identical text (case/whitespace variant) BUMPS — stable id, no duplicate.
+        bumped = client.post(jd_url, json={"text": "  senior DATA   analyst — acme CORP\nPython + SQL role.  "})
+        assert bumped.status_code == 200, f"Step 16 failed: JD bump {bumped.status_code}"
+        bumped_jds = bumped.json()["savedJDs"]
+        assert len(bumped_jds) == 2, "Step 16 failed: duplicate JD created over HTTP"
+        assert bumped_jds[0]["id"] == first_jd_id, "Step 16 failed: HTTP bump lost the stable id"
+
+        # 2c. FIFO cap over HTTP: 12 distinct saves → 10, newest first.
+        for i in range(12):
+            client.post(jd_url, json={"text": f"HTTP JD number {i} for FIFO testing {i}"})
+        jds = client.get("/api/vault").json()["vault"]["savedJDs"]
+        assert len(jds) == 10, f"Step 16 failed: HTTP FIFO cap {len(jds)} != 10"
+        assert jds[0]["title"].startswith("HTTP JD number 11"), "Step 16 failed: newest JD not first"
+
+        # 2d. Blank JD text → 400.
+        assert client.post(jd_url, json={"text": "   "}).status_code == 400, (
+            "Step 16 failed: blank JD text not rejected"
+        )
+
+        # 2e. Resume save / label-update / FIFO / 400.
+        resume_url = "/api/vault/artifacts/resume"
+        r1 = client.post(resume_url, json={
+            "label": "CV Alpha", "template": "modern",
+            "resumeData": {"firstname": "Ada", "lastname": "Lovelace"},
+        })
+        assert r1.status_code == 200, f"Step 16 failed: resume save {r1.status_code}: {r1.text}"
+        assert len(r1.json()["savedResumes"]) == 1, "Step 16 failed: resume count"
+        r2 = client.post(resume_url, json={
+            "label": "cv alpha", "template": "classic", "resumeData": {"firstname": "Ada V2"},
+        })
+        assert r2.status_code == 200, f"Step 16 failed: resume update {r2.status_code}"
+        resumes = r2.json()["savedResumes"]
+        assert len(resumes) == 1 and resumes[0]["template"] == "classic", (
+            "Step 16 failed: HTTP label-match resume update"
+        )
+        assert resumes[0]["resumeData"]["firstname"] == "Ada V2", (
+            "Step 16 failed: HTTP resumeData not refreshed"
+        )
+        for i in range(11):
+            client.post(resume_url, json={
+                "label": f"Snapshot {i}", "template": "minimal", "resumeData": {"n": i},
+            })
+        resumed = client.get("/api/vault").json()["vault"]["savedResumes"]
+        assert len(resumed) == 10 and resumed[0]["label"] == "Snapshot 10", (
+            "Step 16 failed: HTTP resume FIFO cap/order"
+        )
+        assert client.post(resume_url, json={"label": "Empty", "resumeData": {}}).status_code == 400, (
+            "Step 16 failed: empty resumeData not rejected"
+        )
+
+        # 2f. Cover letter save + blank-content 400.
+        cl = client.post("/api/vault/artifacts/cover-letter", json={
+            "title": "Letter", "company": "Acme", "role": "Analyst",
+            "content": "Dear Hiring Manager…",
+        })
+        assert cl.status_code == 200 and len(cl.json()["savedCoverLetters"]) == 1, (
+            "Step 16 failed: cover-letter save"
+        )
+        assert client.post("/api/vault/artifacts/cover-letter", json={"content": "  "}).status_code == 400, (
+            "Step 16 failed: blank cover-letter not rejected"
+        )
+
+        # 2g. DELETE contract: unknown bucket 400, unknown id 404, valid deletes 200.
+        target_id = cl.json()["savedCoverLetters"][0]["id"]
+        assert client.delete("/api/vault/artifacts/banana/whatever").status_code == 400, (
+            "Step 16 failed: unknown bucket not 400"
+        )
+        assert client.delete("/api/vault/artifacts/cover-letter/no-such-id").status_code == 404, (
+            "Step 16 failed: unknown id not 404"
+        )
+        deleted = client.delete(f"/api/vault/artifacts/cover-letter/{target_id}")
+        assert deleted.status_code == 200, f"Step 16 failed: delete {deleted.status_code}"
+        del_body = deleted.json()
+        assert del_body["bucket"] == "cover-letter" and del_body["deletedId"] == target_id, (
+            "Step 16 failed: delete response shape"
+        )
+        assert del_body["savedCoverLetters"] == [] and del_body["savedResumes"] == [] and del_body["savedJDs"] == [], (
+            "Step 16 failed: only the matching bucket key should be populated"
+        )
+        jd_target = client.get("/api/vault").json()["vault"]["savedJDs"][0]["id"]
+        jd_deleted = client.delete(f"/api/vault/artifacts/jd/{jd_target}")
+        assert jd_deleted.status_code == 200 and len(jd_deleted.json()["savedJDs"]) == 9, (
+            "Step 16 failed: JD delete"
+        )
+
+        # 2h. GET contract: the ten keys (7 core sections + 3 artifact buckets)
+        # are all present — the stored document's user_id/updated_at meta keys
+        # ride along exactly as they always did (pre-existing behavior).
+        vault_get = client.get("/api/vault").json()
+        vault_keys = set(vault_get["vault"].keys())
+        assert {
+            "personalDetails", "education", "experiences", "projects",
+            "technicalSkills", "responsibilities", "achievements",
+            "savedJDs", "savedResumes", "savedCoverLetters",
+        } <= vault_keys, f"Step 16 failed: GET vault keys: {sorted(vault_keys)}"
+        put = client.put("/api/vault", json={
+            "personalDetails": {key: f"v{i}" for i, key in enumerate(PERSONAL_DETAILS_KEYS)},
+            "education": [{"organisation": "IIT"}],
+            "experiences": [{"jobtitle": "SWE"}],
+            "projects": [{"projecttitle": "P"}],
+            "technicalSkills": [{"category": "L", "skillList": ["python"]}],
+            "responsibilities": [{"position": "Lead"}],
+            "achievements": [{"achtitle": "A"}],
+        })
+        assert put.status_code == 200, f"Step 16 failed: profile PUT {put.status_code}: {put.text}"
+        assert put.json()["completion"] == 100, (
+            f"Step 16 failed: completion {put.json()['completion']} != 100 with artifacts present"
+        )
+        put_vault = put.json()["vault"]
+        assert len(put_vault["savedJDs"]) == 9 and len(put_vault["savedResumes"]) == 10, (
+            "Step 16 failed: profile PUT wiped the artifact buckets"
+        )
+
+    print("helpers: derive OK | bump-stable-id OK | FIFO caps OK | delete-by-id OK | sanitize caps OK")
+    print(f"completion invariance: full profile → {compute_completion(full_profile)}% with AND without "
+          "artifacts | sanitize contract still exactly 7 keys")
+    print("HTTP: 401 unauth OK | JD save/derive/bump/FIFO/400 OK | resume save/update/FIFO/400 OK | "
+          "cover-letter OK | DELETE 400/404/200 OK")
+    print(f"GET vault keys: {sorted(vault_get['vault'].keys())}")
+    print(f"PUT preserves buckets: JDs={len(put_vault['savedJDs'])} resumes={len(put_vault['savedResumes'])} | "
+          f"completion={put.json()['completion']}")
+
+
+test_step16_vault_artifact_buckets()

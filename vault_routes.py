@@ -18,10 +18,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth_session import get_current_user, read_session_token
 from auth_vault_schemas import (
+    DeleteArtifactResponse,
     ProjectIngestRequest,
     ProjectIngestResponse,
     QuickCraftAutoSelectRequest,
     QuickCraftAutoSelectResponse,
+    SaveCoverLetterRequest,
+    SaveCoverLetterResponse,
+    SaveJDRequest,
+    SaveJDResponse,
+    SaveResumeRequest,
+    SaveResumeResponse,
     VaultPayload,
     VaultResponse,
 )
@@ -38,9 +45,17 @@ from pipeline.step8_quickcraftAutoSelect import (
 from vault_store import (
     compute_completion,
     completion_band,
+    delete_artifact_item,
+    derive_jd_title_company,
     fetch_vault_document,
+    read_artifact_buckets,
+    sanitize_artifact_buckets,
     sanitize_vault_payload,
     save_vault_document,
+    upsert_saved_cover_letter,
+    upsert_saved_jd,
+    upsert_saved_resume,
+    write_artifact_buckets,
 )
 
 router = APIRouter(tags=["Vault"])
@@ -56,7 +71,13 @@ async def get_vault(user: Dict[str, Any] = Depends(get_current_user)) -> VaultRe
         # a complete document to work with.
         vault = sanitize_vault_payload({})
     completion = compute_completion(vault)
-    return VaultResponse(vault=vault, completion=completion, band=completion_band(completion))
+    # FINAL v2 — the response vault ALSO carries the three 10-slot artifact
+    # buckets alongside the 7 core profile sections (additive; completion is
+    # computed on the profile sections only).
+    response_vault = {**vault, **sanitize_artifact_buckets(vault)}
+    return VaultResponse(
+        vault=response_vault, completion=completion, band=completion_band(completion)
+    )
 
 
 @router.put("/api/vault", response_model=VaultResponse)
@@ -66,6 +87,11 @@ async def put_vault(
 ) -> VaultResponse:
     """Persist the full master_vault (sanitized) + return updated completion."""
     cleaned = sanitize_vault_payload(payload.model_dump())
+    # FINAL v2 — the PUT carries ONLY the 7 User Info sections; PRESERVE the
+    # stored artifact buckets (read-modify-write) so a profile save never
+    # wipes JD / resume / cover-letter storage.
+    stored_doc = await fetch_vault_document(str(user["google_sub"]))
+    cleaned.update(sanitize_artifact_buckets(stored_doc or {}))
     stored = await save_vault_document(str(user["google_sub"]), cleaned)
     completion = compute_completion(stored)
     return VaultResponse(vault=stored, completion=completion, band=completion_band(completion))
@@ -159,3 +185,134 @@ async def quickcraft_auto_select(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ResumeGeneratorUpstreamError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+# --- FINAL v2 — Master Vault 10-slot artifact buckets --------------------------
+# All four endpoints ride the authenticated session cookie (401 without it)
+# and write SURGICALLY ($set on the three bucket keys) — the 7 User Info
+# sections are never touched by an artifact write, and the completion math is
+# untouched. Every write enforces the deterministic [:10] newest-first FIFO cap.
+
+_ARTIFACT_BUCKET_KEYS = {
+    "jd": "savedJDs",
+    "resume": "savedResumes",
+    "cover-letter": "savedCoverLetters",
+}
+
+
+@router.post("/api/vault/artifacts/jd", response_model=SaveJDResponse)
+async def save_artifact_jd(
+    body: SaveJDRequest, user: Dict[str, Any] = Depends(get_current_user)
+) -> SaveJDResponse:
+    """Save or bump a JD into the user's savedJDs bucket (max 10).
+
+    Identical normalized JD text (whitespace/case-insensitive) bumps the
+    existing entry — stable id — to the top; title/company are auto-derived
+    from the JD's first line when omitted. Returns the updated savedJDs
+    (newest first). 400 on blank text; 503 without MongoDB.
+    """
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="JD text is required — nothing to save.")
+    title = (body.title or "").strip()
+    company = (body.company or "").strip()
+    if not title or not company:
+        derived_title, derived_company = derive_jd_title_company(text)
+        title = title or derived_title
+        company = company or derived_company
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    buckets["savedJDs"] = upsert_saved_jd(buckets["savedJDs"], text, title, company)
+    updated = await write_artifact_buckets(user_id, buckets)
+    return SaveJDResponse(savedJDs=updated["savedJDs"])
+
+
+@router.post("/api/vault/artifacts/resume", response_model=SaveResumeResponse)
+async def save_artifact_resume(
+    body: SaveResumeRequest, user: Dict[str, Any] = Depends(get_current_user)
+) -> SaveResumeResponse:
+    """Save or update a tailored create_resume JSON snapshot (max 10).
+
+    An explicit ``id`` refreshes that artifact in place; otherwise a
+    case-insensitive ``label`` match refreshes the existing snapshot instead
+    of duplicating it. Returns the updated savedResumes (newest first).
+    400 on empty resumeData; 503 without MongoDB.
+    """
+    if not body.resumeData:
+        raise HTTPException(
+            status_code=400,
+            detail="resumeData is required — send the tailored create_resume JSON snapshot.",
+        )
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    buckets["savedResumes"] = upsert_saved_resume(
+        buckets["savedResumes"], body.label, body.template, body.resumeData, body.id
+    )
+    updated = await write_artifact_buckets(user_id, buckets)
+    return SaveResumeResponse(savedResumes=updated["savedResumes"])
+
+
+@router.post("/api/vault/artifacts/cover-letter", response_model=SaveCoverLetterResponse)
+async def save_artifact_cover_letter(
+    body: SaveCoverLetterRequest, user: Dict[str, Any] = Depends(get_current_user)
+) -> SaveCoverLetterResponse:
+    """Save or update a cover letter (savedCoverLetters, max 10).
+
+    The schema + endpoints are live while the frontend UI shows
+    "Under Construction — Coming Soon". 400 on blank content; 503 without
+    MongoDB.
+    """
+    content = (body.content or "").strip()
+    if not content:
+        raise HTTPException(
+            status_code=400, detail="Cover letter content is required — nothing to save."
+        )
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    buckets["savedCoverLetters"] = upsert_saved_cover_letter(
+        buckets["savedCoverLetters"],
+        body.title,
+        body.company,
+        body.role,
+        body.content,
+        body.id,
+    )
+    updated = await write_artifact_buckets(user_id, buckets)
+    return SaveCoverLetterResponse(savedCoverLetters=updated["savedCoverLetters"])
+
+
+@router.delete(
+    "/api/vault/artifacts/{bucket}/{item_id}", response_model=DeleteArtifactResponse
+)
+async def delete_artifact(
+    bucket: str, item_id: str, user: Dict[str, Any] = Depends(get_current_user)
+) -> DeleteArtifactResponse:
+    """Delete one artifact from the jd / resume / cover-letter bucket.
+
+    Returns the updated list under the matching bucket key ONLY (the other
+    two stay empty). 400 on an unknown bucket; 404 when no id matched.
+    """
+    bucket_key = _ARTIFACT_BUCKET_KEYS.get(bucket.strip().lower())
+    if bucket_key is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown artifact bucket '{bucket}' — expected 'jd', 'resume' "
+                "or 'cover-letter'."
+            ),
+        )
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    items, deleted = delete_artifact_item(buckets[bucket_key], item_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404, detail=f"No {bucket} artifact with id '{item_id}'."
+        )
+    buckets[bucket_key] = items
+    updated = await write_artifact_buckets(user_id, buckets)
+    return DeleteArtifactResponse(
+        bucket=bucket.strip().lower(),
+        deletedId=item_id,
+        deleted=True,
+        **{bucket_key: updated[bucket_key]},
+    )

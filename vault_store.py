@@ -49,13 +49,24 @@ Completion model (weighted, sums to 100) — FINAL v2 polish:
   scored 85 with every section visibly populated). Partial scaling: personal
   keys scale k/13; each array section contributes its weight only at >= 1
   valid entry. Ring bands unchanged: red < 40 · amber 40–79 · green >= 80.
+
+FINAL v2 — 10-slot artifact buckets (additive, orthogonal to the contract):
+  savedJDs           → [{ id, title, company, text, updatedAt }]  (max 10)
+  savedResumes       → [{ id, label, template, resumeData, updatedAt }]  (max 10)
+  savedCoverLetters  → [{ id, title, company, role, content, updatedAt }]  (max 10)
+Each bucket is newest-first with a deterministic [:10] FIFO cap; identical JD
+text bumps the existing entry (stable id) to the top. The buckets NEVER touch
+the 7-section completion math, sanitize_vault_payload's output contract or
+any create_resume consumer — PUT /api/vault (profile saves) PRESERVES the
+stored buckets via read-modify-write, and GET /api/vault serves all ten keys.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from fastapi import HTTPException
 
@@ -306,10 +317,347 @@ def completion_band(percentage: int) -> str:
 
 def build_first_login_vault(google_payload: Dict[str, Any]) -> Dict[str, Any]:
     """First-login master_vault baseline: personalDetails auto-extracted from
-    the verified Google payload, every other section empty."""
-    return sanitize_vault_payload(
+    the verified Google payload, every other section empty (+ the three EMPTY
+    artifact buckets so the stored document shape is complete from day one)."""
+    vault = sanitize_vault_payload(
         {"personalDetails": extract_personal_details_from_google(google_payload)}
     )
+    vault.update(sanitize_artifact_buckets({}))
+    return vault
+
+
+# ---------------------------------------------------------------------------
+# FINAL v2 — Master Vault 10-slot artifact buckets
+# (savedJDs / savedResumes / savedCoverLetters — newest-first, max 10 each)
+# ---------------------------------------------------------------------------
+# Additive and fully orthogonal to the 7-section User Info contract: the
+# completion math, sanitize_vault_payload's output and every create_resume
+# consumer are untouched. Every write path enforces the deterministic [:10]
+# FIFO cap; identical JD text bumps the existing entry (stable id) instead of
+# duplicating it.
+
+ARTIFACT_MAX_ITEMS = 10
+JD_TEXT_MAX_LEN = 20000
+COVER_LETTER_CONTENT_MAX_LEN = 20000
+JD_TITLE_MAX_LEN = 200
+JD_COMPANY_MAX_LEN = 120
+RESUME_LABEL_MAX_LEN = 120
+ARTIFACT_TIMESTAMP_MAX_LEN = 40
+
+# Role/company separators scanned on a JD's first line (in order) when the
+# title/company are omitted — deterministic, never invents anything.
+_JD_COMPANY_SEPARATORS = (" | ", " — ", " – ", " - ", " at ", " @ ")
+_JD_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _artifact_timestamp() -> str:
+    """ISO-8601 UTC timestamp for an artifact save/bump (clamped to 40 chars)."""
+    return datetime.now(timezone.utc).isoformat()[:ARTIFACT_TIMESTAMP_MAX_LEN]
+
+
+def _clean_artifact_id(value: Any) -> str:
+    """Keep a valid incoming artifact UUID; mint a fresh one otherwise."""
+    existing = str(value or "").strip()
+    if existing:
+        try:
+            uuid.UUID(existing)
+            return existing
+        except (ValueError, TypeError):
+            pass
+    return str(uuid.uuid4())
+
+
+def sanitize_artifact_buckets(raw: Any) -> Dict[str, List[Dict[str, Any]]]:
+    """Normalize the three artifact buckets — deterministic [:10] FIFO cap.
+
+    Every bucket is newest-first; non-dict items are dropped; ids are
+    validated/minted; text fields are clamped; ``resumeData`` must be a dict;
+    unknown keys inside items are dropped (strict shapes).
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def bucket_items(key: str) -> List[Dict[str, Any]]:
+        items = raw.get(key)
+        if not isinstance(items, list):
+            return []
+        return [item for item in items if isinstance(item, dict)][:ARTIFACT_MAX_ITEMS]
+
+    savedJDs: List[Dict[str, Any]] = []
+    for item in bucket_items("savedJDs"):
+        savedJDs.append(
+            {
+                "id": _clean_artifact_id(item.get("id")),
+                "title": _clean_text(item.get("title"), JD_TITLE_MAX_LEN),
+                "company": _clean_text(item.get("company"), JD_COMPANY_MAX_LEN),
+                "text": _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
+                "updatedAt": _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
+            }
+        )
+
+    savedResumes: List[Dict[str, Any]] = []
+    for item in bucket_items("savedResumes"):
+        resume_data = item.get("resumeData")
+        savedResumes.append(
+            {
+                "id": _clean_artifact_id(item.get("id")),
+                "label": _clean_text(item.get("label"), RESUME_LABEL_MAX_LEN),
+                "template": _clean_text(item.get("template"), 40) or "classic",
+                "resumeData": resume_data if isinstance(resume_data, dict) else {},
+                "updatedAt": _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
+            }
+        )
+
+    savedCoverLetters: List[Dict[str, Any]] = []
+    for item in bucket_items("savedCoverLetters"):
+        savedCoverLetters.append(
+            {
+                "id": _clean_artifact_id(item.get("id")),
+                "title": _clean_text(item.get("title"), JD_TITLE_MAX_LEN),
+                "company": _clean_text(item.get("company"), JD_COMPANY_MAX_LEN),
+                "role": _clean_text(item.get("role"), JD_COMPANY_MAX_LEN),
+                "content": _clean_text(item.get("content"), COVER_LETTER_CONTENT_MAX_LEN),
+                "updatedAt": _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
+            }
+        )
+
+    return {
+        "savedJDs": savedJDs,
+        "savedResumes": savedResumes,
+        "savedCoverLetters": savedCoverLetters,
+    }
+
+
+def derive_jd_title_company(text: Any) -> Tuple[str, str]:
+    """Auto-derive (title, company) previews from a JD's first line.
+
+    Deterministic house heuristic — NEVER invents anything: the title is the
+    first non-empty line (markdown '#' heading markers stripped, clamped).
+    When that line carries a role/company separator (" | ", " — ", " – ",
+    " - ", " at ", " @ " — scanned in that order), the title becomes the
+    segment BEFORE the separator and the company the segment AFTER (clamped);
+    otherwise the company is "" and the title stays the full first line.
+    """
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return "", ""
+    first = lines[0].lstrip("#").strip()
+    for separator in _JD_COMPANY_SEPARATORS:
+        index = first.find(separator)
+        if index != -1:
+            title = first[:index].strip()[:JD_TITLE_MAX_LEN]
+            company = first[index + len(separator) :].strip()[:JD_COMPANY_MAX_LEN]
+            return (title or first[:JD_TITLE_MAX_LEN].strip()), company
+    return first[:JD_TITLE_MAX_LEN].strip(), ""
+
+
+def _normalize_jd_text(text: Any) -> str:
+    """Whitespace-insensitive, case-insensitive JD identity for dedupe/bumping."""
+    return _JD_WHITESPACE_RE.sub(" ", str(text or "").strip().lower())
+
+
+def upsert_saved_jd(
+    existing: Any, text: Any, title: str = "", company: str = ""
+) -> List[Dict[str, Any]]:
+    """Dedup + bump-to-top + FIFO cap for the savedJDs bucket.
+
+    Identical normalized JD text bumps the EXISTING entry (stable id) to the
+    front — refreshing title/company only when newly provided; anything else
+    inserts a fresh entry (new UUID) at the front. The result is deterministically
+    truncated to ``ARTIFACT_MAX_ITEMS`` (oldest dropped).
+    """
+    items = [item for item in (existing or []) if isinstance(item, dict)]
+    cleaned_text = _clean_text(text, JD_TEXT_MAX_LEN)
+    normalized = _normalize_jd_text(cleaned_text)
+    if normalized:
+        for index, item in enumerate(items):
+            if _normalize_jd_text(item.get("text")) == normalized:
+                items.pop(index)
+                bumped = {
+                    "id": _clean_artifact_id(item.get("id")),
+                    "title": _clean_text(title or item.get("title"), JD_TITLE_MAX_LEN),
+                    "company": _clean_text(company or item.get("company"), JD_COMPANY_MAX_LEN),
+                    "text": cleaned_text,
+                    "updatedAt": _artifact_timestamp(),
+                }
+                return [bumped] + items[: ARTIFACT_MAX_ITEMS - 1]
+    fresh = {
+        "id": str(uuid.uuid4()),
+        "title": _clean_text(title, JD_TITLE_MAX_LEN),
+        "company": _clean_text(company, JD_COMPANY_MAX_LEN),
+        "text": cleaned_text,
+        "updatedAt": _artifact_timestamp(),
+    }
+    return [fresh] + items[: ARTIFACT_MAX_ITEMS - 1]
+
+
+def upsert_saved_resume(
+    existing: Any,
+    label: Any,
+    template: Any,
+    resume_data: Any,
+    item_id: str = "",
+) -> List[Dict[str, Any]]:
+    """Save-or-update for the savedResumes bucket (newest-first, FIFO cap 10).
+
+    Match order: an explicit ``item_id`` (stable in-place update target), else
+    a case-insensitive ``label`` match — re-saving the same label refreshes the
+    snapshot (new template/resumeData/updatedAt) instead of duplicating it.
+    Matched entries keep their id and move to the front; fresh entries get a
+    new UUID. ``resume_data`` must be a dict (non-dict → {}). An omitted label
+    falls back to a deterministic minute-precision timestamp label.
+    """
+    items = [item for item in (existing or []) if isinstance(item, dict)]
+    now = _artifact_timestamp()
+    clean_label = _clean_text(label, RESUME_LABEL_MAX_LEN) or (
+        f"Resume snapshot · {now[:16].replace('T', ' ')}"
+    )
+    clean_template = _clean_text(template, 40) or "classic"
+    data = resume_data if isinstance(resume_data, dict) else {}
+    requested_id = str(item_id or "").strip()
+
+    if requested_id:
+        for index, item in enumerate(items):
+            if str(item.get("id")) == requested_id:
+                items.pop(index)
+                updated = {
+                    "id": requested_id,
+                    "label": clean_label,
+                    "template": clean_template,
+                    "resumeData": data,
+                    "updatedAt": now,
+                }
+                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+    else:
+        label_key = clean_label.lower()
+        for index, item in enumerate(items):
+            if _clean_text(item.get("label"), RESUME_LABEL_MAX_LEN).lower() == label_key:
+                items.pop(index)
+                updated = {
+                    "id": _clean_artifact_id(item.get("id")),
+                    "label": clean_label,
+                    "template": clean_template,
+                    "resumeData": data,
+                    "updatedAt": now,
+                }
+                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+
+    fresh = {
+        "id": str(uuid.uuid4()),
+        "label": clean_label,
+        "template": clean_template,
+        "resumeData": data,
+        "updatedAt": now,
+    }
+    return [fresh] + items[: ARTIFACT_MAX_ITEMS - 1]
+
+
+def upsert_saved_cover_letter(
+    existing: Any,
+    title: Any,
+    company: Any,
+    role: Any,
+    content: Any,
+    item_id: str = "",
+) -> List[Dict[str, Any]]:
+    """Save-or-update for the savedCoverLetters bucket (newest-first, FIFO cap 10).
+
+    Match order: an explicit ``item_id``, else a case-insensitive
+    title+company+role triple. The frontend UI is "Under Construction —
+    Coming Soon" while the schema + endpoints are already live.
+    """
+    items = [item for item in (existing or []) if isinstance(item, dict)]
+    now = _artifact_timestamp()
+    clean_title = _clean_text(title, JD_TITLE_MAX_LEN)
+    clean_company = _clean_text(company, JD_COMPANY_MAX_LEN)
+    clean_role = _clean_text(role, JD_COMPANY_MAX_LEN)
+    clean_content = _clean_text(content, COVER_LETTER_CONTENT_MAX_LEN)
+    requested_id = str(item_id or "").strip()
+
+    if requested_id:
+        for index, item in enumerate(items):
+            if str(item.get("id")) == requested_id:
+                items.pop(index)
+                updated = {
+                    "id": requested_id,
+                    "title": clean_title,
+                    "company": clean_company,
+                    "role": clean_role,
+                    "content": clean_content,
+                    "updatedAt": now,
+                }
+                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+    else:
+        identity = (clean_title.lower(), clean_company.lower(), clean_role.lower())
+        for index, item in enumerate(items):
+            item_identity = (
+                _clean_text(item.get("title"), JD_TITLE_MAX_LEN).lower(),
+                _clean_text(item.get("company"), JD_COMPANY_MAX_LEN).lower(),
+                _clean_text(item.get("role"), JD_COMPANY_MAX_LEN).lower(),
+            )
+            if item_identity == identity:
+                items.pop(index)
+                updated = {
+                    "id": _clean_artifact_id(item.get("id")),
+                    "title": clean_title,
+                    "company": clean_company,
+                    "role": clean_role,
+                    "content": clean_content,
+                    "updatedAt": now,
+                }
+                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+
+    fresh = {
+        "id": str(uuid.uuid4()),
+        "title": clean_title,
+        "company": clean_company,
+        "role": clean_role,
+        "content": clean_content,
+        "updatedAt": now,
+    }
+    return [fresh] + items[: ARTIFACT_MAX_ITEMS - 1]
+
+
+def delete_artifact_item(existing: Any, item_id: Any) -> Tuple[List[Dict[str, Any]], bool]:
+    """Remove one artifact by id — returns ``(remaining_items, deleted)``."""
+    items = [item for item in (existing or []) if isinstance(item, dict)]
+    target = str(item_id or "").strip()
+    for index, item in enumerate(items):
+        if str(item.get("id")) == target:
+            items.pop(index)
+            return items, True
+    return items, False
+
+
+async def read_artifact_buckets(user_id: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Current normalized artifact buckets for a user (empty when no document)."""
+    database = _require_database()
+    doc = await database.master_vault.find_one({"user_id": user_id}, {"_id": 0})
+    return sanitize_artifact_buckets(doc or {})
+
+
+async def write_artifact_buckets(
+    user_id: str, buckets: Dict[str, List[Dict[str, Any]]]
+) -> Dict[str, List[Dict[str, Any]]]:
+    """$set the three artifact buckets (+ updated_at) and return them normalized.
+
+    Surgical update — the 7 User Info sections are NEVER touched by an
+    artifact write, and an upsert-created document still carries ``user_id``.
+    """
+    database = _require_database()
+    normalized = sanitize_artifact_buckets(buckets)
+    await database.master_vault.update_one(
+        {"user_id": user_id},
+        {
+            "$set": {
+                "user_id": user_id,
+                **normalized,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
+        upsert=True,
+    )
+    return normalized
 
 
 def _require_database():
