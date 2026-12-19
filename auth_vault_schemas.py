@@ -191,42 +191,50 @@ class QuickCraftAutoSelectResponse(BaseModel):
 
 # ---------------------------------------------------------------------------
 # Subphase 2E — per-entry granular refinement (POST /api/resume/refine-entry)
+# FINAL v2.1 mode matrix: experiences/projects accept the four Garud actions
+# (brief / detailed / technical / plain_clear) plus "moderate" as a
+# backward-compatible alias (legacy callers + the /vault Enhance button);
+# positionsOfResponsibility/achievements accept enhance_oneliner ONLY. The
+# education + skills sections were REMOVED from the surface (their AI refine
+# buttons are gone from /create_resume) — any request naming them is rejected
+# with HTTP 422 by the Literal validators below.
 # ---------------------------------------------------------------------------
 
-# The six refinable sections and their STRICT mode pairings. education /
-# experiences / projects only accept the three ATS depth modes; skills /
-# positionsOfResponsibility / achievements only accept enhance_oneliner.
-# Anything else (including an unknown section or mode) is rejected with HTTP
-# 422 by the Pydantic validators below.
+# The refinable sections and their STRICT mode pairings. Anything else
+# (including an unknown section or mode) is rejected with HTTP 422 by the
+# Pydantic validators below.
 ENTRY_SECTION_MODES: Dict[str, tuple] = {
-    "education": ("detailed", "moderate", "brief"),
-    "experiences": ("detailed", "moderate", "brief"),
-    "projects": ("detailed", "moderate", "brief"),
-    "skills": ("enhance_oneliner",),
+    "experiences": ("brief", "detailed", "moderate", "technical", "plain_clear"),
+    "projects": ("brief", "detailed", "moderate", "technical", "plain_clear"),
     "positionsOfResponsibility": ("enhance_oneliner",),
     "achievements": ("enhance_oneliner",),
 }
 
 
 class EntryRefineRequest(BaseModel):
-    """Body of ``POST /api/resume/refine-entry`` (Subphase 2E).
+    """Body of ``POST /api/resume/refine-entry`` (Subphase 2E, FINAL v2.1).
 
     ``entry`` is the SINGLE entry object being refined, in the canonical
     create_resume/vault item shape (e.g. ``{ jobtitle, employer, jobdescription,
-    ... }`` for experiences, ``{ category, skillList }`` for skills). Every key
-    the user did not ask to refine passes through the endpoint UNCHANGED — the
-    model may only rewrite the section's description field.
+    ... }`` for experiences). Every key the user did not ask to refine passes
+    through the endpoint UNCHANGED — the model may only rewrite the section's
+    description field.
     """
 
     section: Literal[
-        "education",
         "experiences",
         "projects",
-        "skills",
         "positionsOfResponsibility",
         "achievements",
     ] = Field(..., description="The resume section the entry belongs to.")
-    mode: Literal["detailed", "moderate", "brief", "enhance_oneliner"] = Field(
+    mode: Literal[
+        "brief",
+        "detailed",
+        "moderate",
+        "technical",
+        "plain_clear",
+        "enhance_oneliner",
+    ] = Field(
         ...,
         description="Refinement depth — strictly paired with the section (see ENTRY_SECTION_MODES).",
     )
@@ -252,10 +260,9 @@ class EntryRefineResponse(BaseModel):
 
     ``refinedEntry`` keeps EVERY original key of the input entry (dates, flags,
     orgs, vault_ids …) unchanged; only the section's description field carries
-    the model's refined text (skills: the canonically re-cased tag list — the
-    exact skill set is preserved by construction). ``warnings`` carry the
-    zero-hallucination guardrail notes (stripped fabricated percentages,
-    flagged new metrics, stripped out-of-stack skills, bullet-count deviations).
+    the model's refined text. ``warnings`` carry the zero-hallucination
+    guardrail notes (stripped fabricated percentages, flagged new metrics,
+    stripped out-of-stack skills, bullet-count deviations).
     """
 
     refinedEntry: Dict[str, Any] = Field(

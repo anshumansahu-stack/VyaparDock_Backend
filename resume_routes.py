@@ -1,11 +1,14 @@
-"""Per-entry resume refinement endpoints (Subphase 2E).
+"""Per-entry resume refinement endpoints (Subphase 2E, FINAL v2.1 matrix).
 
-  POST /api/resume/refine-entry — refines ONE resume entry (education /
-  experiences / projects / skills / positionsOfResponsibility / achievements)
-  into a strictly paired ATS mode (detailed / moderate / brief for the three
-  description sections; enhance_oneliner for skills / PoR / AOC) via Garud.
-  The response is ``{ refinedEntry, warnings }`` — guardrail-validated, never
-  auto-applied; the frontend applies it surgically to a single entry card.
+  POST /api/resume/refine-entry — refines ONE resume entry via Garud:
+    experiences / projects                  → brief / detailed / moderate
+                                              (backward-compatible alias) /
+                                              technical / plain_clear
+    positionsOfResponsibility / achievements → enhance_oneliner
+  The education + skills sections were REMOVED from the surface in FINAL v2.1
+  — any request naming them is rejected with HTTP 422. The response is
+  ``{ refinedEntry, warnings }`` — guardrail-validated, never auto-applied;
+  the frontend applies it surgically to a single entry card.
 
 Stateless AI transform (no DB writes, no auth gate — identical posture to
 /generate-resume-draft and /api/vault/projects/ingest). Error mapping mirrors
@@ -29,12 +32,12 @@ router = APIRouter(tags=["Resume Refinement"])
 
 @router.post("/api/resume/refine-entry", response_model=EntryRefineResponse)
 async def refine_resume_entry(body: EntryRefineRequest) -> EntryRefineResponse:
-    """Refine a single resume entry with Garud (Subphase 2E).
+    """Refine a single resume entry with Garud (FINAL v2.1 matrix).
 
-    Strict section-mode validation (422 on any mismatch), deterministic
-    zero-hallucination guardrails (fabricated percentages stripped, new metrics
-    flagged, out-of-stack project skills stripped, skills path fully
-    deterministic — the model is never called for it).
+    Strict section-mode validation (422 on any mismatch — including the
+    removed education/skills sections), deterministic zero-hallucination
+    guardrails for EVERY mode (fabricated percentages stripped, new metrics
+    flagged, out-of-stack project skills stripped).
     """
     try:
         return refine_entry(body)

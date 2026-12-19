@@ -1,14 +1,23 @@
-"""Step 9 — Per-Entry Granular Refinement (Subphase 2E): POST /api/resume/refine-entry.
+"""Step 9 — Per-Entry Granular Refinement (Subphase 2E, FINAL v2.1 matrix).
 
-Refines ONE resume entry at a time into a chosen ATS mode:
+POST /api/resume/refine-entry — refines ONE resume entry at a time:
 
-  education · experiences · projects                 → detailed (3-4 bullets) |
-                                                        moderate (2-3 bullets) |
-                                                        brief (1-2 bullets)
-  skills · positionsOfResponsibility · achievements  → enhance_oneliner (1-2 lines)
+  experiences · projects                 → brief (1-2 bullets) |
+                                            detailed (3-4 bullets) |
+                                            moderate (2-3 bullets, backward-
+                                            compatible alias) |
+                                            technical (stack-precision) |
+                                            plain_clear (jargon-free)
+  positionsOfResponsibility ·
+  achievements                           → enhance_oneliner (1-2 lines)
+
+The ``education`` and ``skills`` sections were REMOVED from the refinement
+surface in FINAL v2.1 (their AI refine buttons are gone from /create_resume) —
+``auth_vault_schemas.EntryRefineRequest`` rejects them with HTTP 422 before
+this module is ever reached.
 
 Zero-hallucination & skill-preservation guardrails run AFTER the model and are
-DETERMINISTIC (the model output is never trusted):
+DETERMINISTIC (the model output is never trusted) for EVERY mode:
 
   • only the section's description field is ever taken from the model — every
     other key (dates, flags, orgs, vault_ids, aiStatus …) passes through from
@@ -17,11 +26,8 @@ DETERMINISTIC (the model output is never trusted):
   • fabricated PERCENTAGE metrics absent from the entry are stripped (with a
     warning); any other new numeric token is flagged for verification;
   • project ``skillstack`` tags the model adds beyond the entry's existing
-    stack are stripped (after canonical sanitization) with a warning;
-  • the ``skills`` section NEVER calls the model at all — its skill list is
-    rebuilt deterministically through the shared canonical sanitizer family
-    (``_split_skill_fragments`` + ``_capitalize_skill`` + canonicalTags.json),
-    so zero skills can ever be added or removed, only re-cased/re-formatted.
+    stack are stripped (after canonical sanitization) with a warning — the
+    ``technical`` mode's "no new tools" rule is enforced deterministically.
 
 House pattern (identical to step7/step8): the same NVIDIA NIM client factory
 (``_create_nim_client`` → ``ResumeGeneratorConfigError`` → HTTP 503), model
@@ -41,7 +47,6 @@ if __package__:
         ResumeGeneratorConfigError,
         ResumeGeneratorUpstreamError,
         _as_str,
-        _capitalize_skill,
         _create_nim_client,
         _extract_json_object,
         _fallback_model_name,
@@ -49,14 +54,12 @@ if __package__:
         _nim_create_kwargs,
         _resume_model_name,
         _sanitize_skillstack,
-        _split_skill_fragments,
     )
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
     from step6_resumeGenerator import (
         ResumeGeneratorConfigError,
         ResumeGeneratorUpstreamError,
         _as_str,
-        _capitalize_skill,
         _create_nim_client,
         _extract_json_object,
         _fallback_model_name,
@@ -64,7 +67,6 @@ else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
         _nim_create_kwargs,
         _resume_model_name,
         _sanitize_skillstack,
-        _split_skill_fragments,
     )
 
 from auth_vault_schemas import (
@@ -77,7 +79,6 @@ from auth_vault_schemas import (
 # The section's refined description field + its length clamp (the exact
 # create_resume/vault per-section schema — vault_store._SECTION_ITEM_KEYS).
 SECTION_TEXT_FIELDS: Dict[str, Tuple[str, int]] = {
-    "education": ("edudescription", 1000),
     "experiences": ("jobdescription", 1000),
     "projects": ("projectdescription", 500),
     "positionsOfResponsibility": ("posdescription", 1000),
@@ -88,6 +89,8 @@ MODE_BULLET_RANGE: Dict[str, Tuple[int, int]] = {
     "detailed": (3, 4),
     "moderate": (2, 3),
     "brief": (1, 2),
+    "technical": (2, 4),
+    "plain_clear": (2, 4),
     "enhance_oneliner": (1, 2),
 }
 MODE_TASK_RULES: Dict[str, str] = {
@@ -104,6 +107,17 @@ MODE_TASK_RULES: Dict[str, str] = {
     "brief": (
         "TASK (brief): Condense the entry into a tight, high-impact 1-2 bullet "
         "summary, retaining the core outcomes and every existing tech term."
+    ),
+    "technical": (
+        "TASK (technical): Sharpen engineering/domain terminology and technical "
+        "precision — emphasize architecture, methodology and the precision of "
+        "the EXISTING stack. NEVER add tools, frameworks, languages or skills "
+        "that are not already named in the entry (zero hallucinated skills)."
+    ),
+    "plain_clear": (
+        "TASK (plain_clear): Simplify dense jargon and unexplained acronyms into "
+        "crisp, accessible, recruiter-friendly impact statements — NEVER lose "
+        "concrete facts, numbers or outcomes, and never invent anything."
     ),
     "enhance_oneliner": (
         "TASK (enhance_oneliner): Sharpen the entry into 1-2 crisp lines with "
@@ -216,38 +230,6 @@ def _guard_project_skillstack(
     return kept
 
 
-def _canonicalize_skill_list(skill_list: Any, warnings: List[str]) -> List[str]:
-    """Deterministic skills-path normalizer — the EXACT skill set is preserved.
-
-    Every tag runs through the shared canonical sanitizer family
-    (``_split_skill_fragments`` + ``_capitalize_skill`` + canonicalTags.json +
-    case-insensitive dedupe), so only formatting/canonical casing can change —
-    no skill is ever added or removed (compound tags split into their own
-    tokens; over-long unsplittable tags are dropped WITH a warning).
-    """
-    raw_tags = [
-        _as_str(item)
-        for item in (skill_list if isinstance(skill_list, list) else [])
-        if _as_str(item).strip()
-    ]
-    canonical: List[str] = []
-    seen: set = set()
-    for raw in raw_tags:
-        for fragment in _split_skill_fragments(raw):
-            tag = _capitalize_skill(fragment)
-            key = tag.lower()
-            if key not in seen:
-                seen.add(key)
-                canonical.append(tag)
-    if canonical != raw_tags:
-        warnings.append(
-            "Skill tags were normalized to canonical casing/formatting through the "
-            "shared sanitizer — the exact skill set is preserved (zero skills added "
-            "or removed)."
-        )
-    return canonical
-
-
 def _extract_model_text(raw: Dict[str, Any], text_field: str) -> str:
     """Pull the refined description out of the model's ``refinedEntry`` object."""
     refined = raw.get("refinedEntry")
@@ -270,20 +252,20 @@ def _warn_bullet_count(
 
 
 def refine_entry(request: EntryRefineRequest) -> EntryRefineResponse:
-    """Refine ONE resume entry (Subphase 2E).
+    """Refine ONE resume entry (Subphase 2E, FINAL v2.1 matrix).
 
     The model only ever rewrites the section's description field; every other
     key passes through unchanged and the deterministic guardrails below run
-    AFTER the model, so Garud can never fabricate metrics, inject skills or
-    alter facts. The ``skills`` section skips the model entirely (pure
-    deterministic canonicalization). Mirrors the step7/step8 house NIM pattern
+    AFTER the model for EVERY mode, so Garud can never fabricate metrics,
+    inject skills or alter facts. Mirrors the step7/step8 house NIM pattern
     (client factory → 503, fallback-model retry, JSON extraction → 502).
     """
     section = request.section
     mode = request.mode
     entry = request.entry if isinstance(request.entry, dict) else {}
 
-    # Defense in depth — the Pydantic validator already enforces this pairing.
+    # Defense in depth — the Pydantic validator already enforces this pairing
+    # (and rejects the removed education/skills sections outright).
     allowed_modes = ENTRY_SECTION_MODES.get(section, ())
     if mode not in allowed_modes:
         raise ValueError(
@@ -293,22 +275,7 @@ def refine_entry(request: EntryRefineRequest) -> EntryRefineResponse:
 
     warnings: List[str] = []
 
-    # --- skills: DETERMINISTIC canonicalization — the model is NEVER called,
-    # so the exact skill set is preserved by construction (zero additions).
-    if section == "skills":
-        raw_skill_list = entry.get("skillList")
-        raw_tags = [
-            _as_str(item)
-            for item in (raw_skill_list if isinstance(raw_skill_list, list) else [])
-            if _as_str(item).strip()
-        ]
-        if not raw_tags:
-            raise ValueError("The skills entry has no skill tags — nothing to refine.")
-        refined = dict(entry)
-        refined["skillList"] = _canonicalize_skill_list(entry.get("skillList"), warnings)
-        return EntryRefineResponse(refinedEntry=refined, warnings=warnings)
-
-    # --- Model-backed sections (education/experiences/projects/PoR/achievements)
+    # --- Model-backed sections (experiences/projects/PoR/achievements)
     text_field, max_len = SECTION_TEXT_FIELDS[section]
     has_content = any(
         _as_str(value).strip()

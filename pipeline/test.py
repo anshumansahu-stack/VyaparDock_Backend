@@ -1518,7 +1518,8 @@ test_step13_quickcraft_auto_select()
 
 ## Step 14: Subphase 2E — tag-regex audit parity + POST /api/resume/refine-entry
 ##          (strict section-mode validation, passthrough merge, fabricated-metric
-##          guards, deterministic skills canonicalization + NIM error mapping)
+##          guards + NIM error mapping). FINAL v2.1: the education + skills
+##          sections were REMOVED from the endpoint — they must 422 now.
 def test_step14_entry_refine_and_tag_audit():
     import os
 
@@ -1598,27 +1599,34 @@ def test_step14_entry_refine_and_tag_audit():
         f"Step 14 failed: draft skillList parity: {draft_parity['technicalskills'][0]['skillList']}"
     )
 
-    # --- 2. Strict section-mode validation → HTTP 422 (Pydantic pairing)
+    # --- 2. Strict section-mode validation → HTTP 422 (Pydantic pairing).
+    #        FINAL v2.1: education + skills are REMOVED sections (Literal 422);
+    #        experiences/projects take brief/detailed/moderate/technical/plain_clear;
+    #        positionsOfResponsibility/achievements take enhance_oneliner ONLY.
     try:
         EntryRefineRequest(section="skills", mode="detailed", entry={})
-        raise AssertionError("Step 14 failed: skills+detailed pairing not rejected")
+        raise AssertionError("Step 14 failed: skills section not rejected (removed in FINAL v2.1)")
     except ValidationError:
         pass
     try:
         EntryRefineRequest(section="education", mode="enhance_oneliner", entry={})
-        raise AssertionError("Step 14 failed: education+enhance_oneliner pairing not rejected")
+        raise AssertionError("Step 14 failed: education section not rejected (removed in FINAL v2.1)")
     except ValidationError:
         pass
 
     http = TestClient(app)
     url = "/api/resume/refine-entry"
     for section, mode in (
-        ("education", "enhance_oneliner"),
-        ("experiences", "spicy"),  # unknown mode → Literal 422
-        ("skills", "detailed"),
-        ("positionsOfResponsibility", "brief"),
-        ("achievements", "moderate"),
-        ("banana", "brief"),  # unknown section → Literal 422
+        ("education", "enhance_oneliner"),           # removed section → Literal 422
+        ("skills", "detailed"),                      # removed section → Literal 422
+        ("experiences", "spicy"),                    # unknown mode → Literal 422
+        ("banana", "brief"),                         # unknown section → Literal 422
+        ("experiences", "enhance_oneliner"),         # pairing 422
+        ("projects", "enhance_oneliner"),            # pairing 422
+        ("positionsOfResponsibility", "brief"),      # pairing 422
+        ("positionsOfResponsibility", "technical"),  # pairing 422 (v2.1 mode)
+        ("achievements", "moderate"),                # pairing 422
+        ("achievements", "plain_clear"),             # pairing 422 (v2.1 mode)
     ):
         bad = http.post(url, json={"section": section, "mode": mode, "entry": {"organisation": "MIT"}})
         assert bad.status_code == 422, (
@@ -1630,11 +1638,8 @@ def test_step14_entry_refine_and_tag_audit():
     assert empty.status_code == 400, f"Step 14 failed: empty entry status {empty.status_code}"
     blank = http.post(url, json={"section": "projects", "mode": "brief", "entry": {"projecttitle": "   "}})
     assert blank.status_code == 400, "Step 14 failed: blank entry not rejected"
-    empty_skills = http.post(url, json={
-        "section": "skills", "mode": "enhance_oneliner",
-        "entry": {"category": "L", "skillList": []},
-    })
-    assert empty_skills.status_code == 400, "Step 14 failed: empty skills entry not rejected"
+    # (The old empty-skills 400 case is gone — skills is a REMOVED section in
+    # FINAL v2.1 and every skills request 422s at the schema layer, entry or not.)
 
     # --- 4. NIM error mapping: 503 (no key) / 502 (unparseable output)
     projects_entry = {
@@ -1708,31 +1713,16 @@ def test_step14_entry_refine_and_tag_audit():
         "Step 14 failed: out-of-stack skill warning missing"
     )
 
-    # --- 7. Education (detailed): edudescription refined, facts untouched
-    edu_client = MagicMock()
-    edu_client.chat.completions.create.return_value = _fake_completion(
-        json.dumps({
-            "refinedEntry": {
-                "organisation": "HACKED UNI",
-                "edudescription": "– Completed a B.Tech with CGPA 8.5 at IIT.",
-            }
+    # --- 7. Education was REMOVED from the refinement surface in FINAL v2.1 —
+    #         a fully valid entry must still 422, and NIM is never reached.
+    with patch.object(step9, "_create_nim_client", side_effect=AssertionError("education refine must never reach NIM")):
+        edu_forbidden = http.post(url, json={
+            "section": "education", "mode": "detailed",
+            "entry": {"organisation": "IIT", "degree": "B.Tech", "edudescription": "Completed a B.Tech."},
         })
+    assert edu_forbidden.status_code == 422, (
+        f"Step 14 failed: education not 422 (got {edu_forbidden.status_code})"
     )
-    edu_entry = {
-        "organisation": "IIT", "degree": "B.Tech", "studyboard": "CBSE", "cgpa": "8.5",
-        "startDate": "2019-01-01", "endDate": "2023-01-01", "edudescription": "",
-    }
-    with patch.object(step9, "_create_nim_client", return_value=edu_client):
-        edu_ok = http.post(url, json={"section": "education", "mode": "detailed", "entry": edu_entry})
-    assert edu_ok.status_code == 200, f"Step 14 failed: education status {edu_ok.status_code}"
-    edu_body = edu_ok.json()
-    assert edu_body["refinedEntry"]["organisation"] == "IIT", "Step 14 failed: education passthrough broken"
-    assert edu_body["refinedEntry"]["cgpa"] == "8.5"
-    assert edu_body["refinedEntry"]["edudescription"].startswith("– Completed a B.Tech"), (
-        "Step 14 failed: education description not refined"
-    )
-    # "8.5" IS in the entry facts → no fabricated-metric warning for it.
-    assert not any("8.5" in w for w in edu_body["warnings"]), "Step 14 failed: false metric warning"
 
     # --- 8. PoR + Achievements (enhance_oneliner): descriptions refined
     por_client = MagicMock()
@@ -1759,19 +1749,17 @@ def test_step14_entry_refine_and_tag_audit():
     assert ach_ok.json()["refinedEntry"]["achtitle"] == "Hackathon Winner"
     assert ach_ok.json()["refinedEntry"]["achdesc"].startswith("– Won the national")
 
-    # --- 9. Skills (enhance_oneliner): DETERMINISTIC — NIM is never called
-    with patch.object(step9, "_create_nim_client", side_effect=AssertionError("skills refine must never call NIM")):
-        skills_ok = http.post(url, json={
+    # --- 9. Skills was REMOVED from the refinement surface in FINAL v2.1 —
+    #         the deterministic canonicalization path is gone with it; every
+    #         skills request 422s at the schema layer and NIM is never reached.
+    with patch.object(step9, "_create_nim_client", side_effect=AssertionError("skills refine must never reach NIM")):
+        skills_forbidden = http.post(url, json={
             "section": "skills", "mode": "enhance_oneliner",
             "entry": {"category": "Languages", "skillList": ["mysql", "nodejs", "FASTAPI", "power bi"]},
         })
-    assert skills_ok.status_code == 200, f"Step 14 failed: skills status {skills_ok.status_code}: {skills_ok.text}"
-    skills_refined = skills_ok.json()["refinedEntry"]
-    assert skills_refined["skillList"] == ["MySQL", "Node.js", "FastAPI", "Power BI"], (
-        f"Step 14 failed: skills canonicalization: {skills_refined['skillList']}"
+    assert skills_forbidden.status_code == 422, (
+        f"Step 14 failed: skills not 422 (got {skills_forbidden.status_code})"
     )
-    assert skills_refined["category"] == "Languages", "Step 14 failed: skills category altered"
-    assert len(skills_refined["skillList"]) == 4, "Step 14 failed: skills set not preserved"
 
     # --- 10. Graceful degradation: no refined text → entry kept + warning;
     #         bullet-count deviation → soft warning.
@@ -1799,12 +1787,12 @@ def test_step14_entry_refine_and_tag_audit():
     )
 
     print("tag audit: edge symbols intact | underscore split | vault+draft parity OK")
-    print(f"validation: 422 pairings + 400 empty + 503/502 NIM mapping OK "
-          f"({empty.status_code}/{blank.status_code}/{empty_skills.status_code}/"
+    print(f"validation: 422 pairings (+ removed education/skills sections) + 400 empty + "
+          f"503/502 NIM mapping OK ({empty.status_code}/{blank.status_code}/"
+          f"{edu_forbidden.status_code}/{skills_forbidden.status_code}/"
           f"{no_key.status_code}/{bad_json.status_code})")
     print(f"experiences refined: {refined['jobdescription']!r}")
     print(f"projects skill-stack guard: {proj_body['refinedEntry']['skillstack']}")
-    print(f"skills deterministic: {skills_refined['skillList']}")
     print(f"warnings sample: {body['warnings'][:2]}")
 
 
@@ -2358,3 +2346,195 @@ def test_step16_vault_artifact_buckets():
 
 
 test_step16_vault_artifact_buckets()
+## Step 17: FINAL v2.1 — refine-entry mode matrix: experiences/projects accept
+##          brief | detailed | moderate (alias) | technical | plain_clear;
+##          PoR/achievements accept enhance_oneliner ONLY; education + skills
+##          sections are REJECTED with 422; dedicated technical/plain_clear
+##          prompts + the same zero-hallucination guardrails across all modes.
+def test_step17_refine_mode_matrix():
+    # pipeline.* instance — the SAME module the app's resume_routes endpoint calls.
+    import pipeline.step9_entryRefiner as step9
+    from auth_vault_schemas import ENTRY_SECTION_MODES, EntryRefineRequest
+
+    print("\n===== STEP 17: REFINE MODE MATRIX (FINAL v2.1) =====")
+
+    # --- 1. Schema matrix: the four surviving sections + their exact pairings.
+    assert set(ENTRY_SECTION_MODES) == {
+        "experiences", "projects", "positionsOfResponsibility", "achievements",
+    }, f"Step 17 failed: ENTRY_SECTION_MODES sections: {sorted(ENTRY_SECTION_MODES)}"
+    assert ENTRY_SECTION_MODES["experiences"] == (
+        "brief", "detailed", "moderate", "technical", "plain_clear"
+    ), f"Step 17 failed: experiences modes: {ENTRY_SECTION_MODES['experiences']}"
+    assert ENTRY_SECTION_MODES["projects"] == ENTRY_SECTION_MODES["experiences"], (
+        "Step 17 failed: projects modes differ from experiences"
+    )
+    assert ENTRY_SECTION_MODES["positionsOfResponsibility"] == ("enhance_oneliner",)
+    assert ENTRY_SECTION_MODES["achievements"] == ("enhance_oneliner",)
+
+    # Every valid pairing constructs cleanly …
+    for section, mode in (
+        ("experiences", "brief"), ("experiences", "detailed"), ("experiences", "moderate"),
+        ("experiences", "technical"), ("experiences", "plain_clear"),
+        ("projects", "brief"), ("projects", "detailed"), ("projects", "moderate"),
+        ("projects", "technical"), ("projects", "plain_clear"),
+        ("positionsOfResponsibility", "enhance_oneliner"),
+        ("achievements", "enhance_oneliner"),
+    ):
+        EntryRefineRequest(section=section, mode=mode, entry={"x": "1"})  # must not raise
+    # … and every invalid pairing (or removed section / unknown mode) raises.
+    for section, mode in (
+        ("education", "detailed"), ("education", "brief"),             # removed sections
+        ("skills", "enhance_oneliner"), ("skills", "brief"),           # removed sections
+        ("experiences", "enhance_oneliner"),                           # pairing 422
+        ("projects", "plain"),                                         # typo mode → Literal
+        ("positionsOfResponsibility", "technical"),                    # pairing 422
+        ("positionsOfResponsibility", "plain_clear"),                  # pairing 422
+        ("achievements", "detailed"),                                  # pairing 422
+        ("experiences", "spicy"),                                      # unknown mode
+    ):
+        try:
+            EntryRefineRequest(section=section, mode=mode, entry={"x": "1"})
+            raise AssertionError(f"Step 17 failed: {section}+{mode} not rejected")
+        except ValidationError:
+            pass
+
+    # --- 2. HTTP: removed sections 422 even with a fully valid entry.
+    http = TestClient(app)
+    url = "/api/resume/refine-entry"
+    edu = http.post(url, json={
+        "section": "education", "mode": "detailed",
+        "entry": {"organisation": "IIT", "degree": "B.Tech", "edudescription": "B.Tech CSE."},
+    })
+    assert edu.status_code == 422, f"Step 17 failed: education not 422 (got {edu.status_code})"
+    skills = http.post(url, json={
+        "section": "skills", "mode": "enhance_oneliner",
+        "entry": {"category": "Languages", "skillList": ["python"]},
+    })
+    assert skills.status_code == 422, f"Step 17 failed: skills not 422 (got {skills.status_code})"
+
+    # --- 3. technical mode (experiences): dedicated prompt + guardrails intact.
+    exp_entry = {
+        "jobtitle": "Data Engineer", "employer": "Acme", "startDate": "2024-01-01",
+        "endDate": "Present", "isCurrent": True,
+        "jobdescription": "Led data platform migration. Automated pipelines with Python. Improved retention.",
+    }
+    tech_client = MagicMock()
+    tech_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "refinedEntry": {
+                "jobdescription": (
+                    "– Architected the data-platform migration end to end.\n"
+                    "– Automated 12 ingestion pipelines with Python.\n"
+                    "– Cut manual reporting effort by 99%."  # fabricated percent → must strip
+                ),
+            }
+        })
+    )
+    with patch.object(step9, "_create_nim_client", return_value=tech_client):
+        tech_ok = http.post(url, json={"section": "experiences", "mode": "technical", "entry": exp_entry})
+    assert tech_ok.status_code == 200, f"Step 17 failed: technical status {tech_ok.status_code}: {tech_ok.text}"
+    tech_body = tech_ok.json()
+    tech_refined = tech_body["refinedEntry"]
+    assert tech_refined["jobtitle"] == "Data Engineer" and tech_refined["employer"] == "Acme", (
+        "Step 17 failed: technical-mode passthrough broken"
+    )
+    assert "99" not in tech_refined["jobdescription"], (
+        f"Step 17 failed: fabricated percent survived technical mode: {tech_refined['jobdescription']}"
+    )
+    assert any("99%" in w for w in tech_body["warnings"]), (
+        "Step 17 failed: technical percent-strip warning missing"
+    )
+    assert any("'12'" in w for w in tech_body["warnings"]), (
+        "Step 17 failed: technical new-metric flag missing"
+    )
+    # The dedicated technical prompt must have been sent (architecture/methodology
+    # emphasis + the zero-hallucinated-skills rule).
+    tech_messages = tech_client.chat.completions.create.call_args.kwargs["messages"]
+    tech_user_prompt = tech_messages[1]["content"]
+    assert "TASK (technical)" in tech_user_prompt and "architecture" in tech_user_prompt.lower(), (
+        "Step 17 failed: technical task rule not in the prompt"
+    )
+    assert "NEVER add tools" in tech_user_prompt, (
+        "Step 17 failed: technical no-new-tools rule not in the prompt"
+    )
+
+    # --- 4. plain_clear mode (projects): dedicated prompt + skill-stack guard.
+    projects_entry = {
+        "projecttitle": "P",
+        "projectdescription": "Built an ETL pipeline with Python.",
+        "skillstack": ["Python", "MySQL"],
+    }
+    plain_client = MagicMock()
+    plain_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({
+            "refinedEntry": {
+                "projectdescription": "– Built an automated data pipeline using Python.",
+                "skillstack": ["Python", "MySQL", "Terraform"],  # Terraform ∉ original → strip
+            }
+        })
+    )
+    with patch.object(step9, "_create_nim_client", return_value=plain_client):
+        plain_ok = http.post(url, json={"section": "projects", "mode": "plain_clear", "entry": projects_entry})
+    assert plain_ok.status_code == 200, f"Step 17 failed: plain_clear status {plain_ok.status_code}: {plain_ok.text}"
+    plain_body = plain_ok.json()
+    assert plain_body["refinedEntry"]["skillstack"] == ["Python", "MySQL"], (
+        f"Step 17 failed: plain_clear skill-stack guard: {plain_body['refinedEntry']['skillstack']}"
+    )
+    assert any("Terraform" in w for w in plain_body["warnings"]), (
+        "Step 17 failed: plain_clear out-of-stack skill warning missing"
+    )
+    plain_messages = plain_client.chat.completions.create.call_args.kwargs["messages"]
+    plain_user_prompt = plain_messages[1]["content"]
+    assert "TASK (plain_clear)" in plain_user_prompt and "jargon" in plain_user_prompt.lower(), (
+        "Step 17 failed: plain_clear task rule not in the prompt"
+    )
+    assert "accessible" in plain_user_prompt.lower(), (
+        "Step 17 failed: plain_clear accessibility rule not in the prompt"
+    )
+
+    # --- 5. moderate alias (backward compat) + brief on projects: 200 flows.
+    alias_client = MagicMock()
+    alias_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {"jobdescription": "– Led the platform migration."}})
+    )
+    with patch.object(step9, "_create_nim_client", return_value=alias_client):
+        alias_ok = http.post(url, json={"section": "experiences", "mode": "moderate", "entry": exp_entry})
+    assert alias_ok.status_code == 200, f"Step 17 failed: moderate alias status {alias_ok.status_code}"
+    assert "TASK (moderate)" in alias_client.chat.completions.create.call_args.kwargs["messages"][1]["content"], (
+        "Step 17 failed: moderate alias task rule not in the prompt"
+    )
+    brief_client = MagicMock()
+    brief_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {"projectdescription": "– Built an ETL pipeline in Python."}})
+    )
+    with patch.object(step9, "_create_nim_client", return_value=brief_client):
+        brief_ok = http.post(url, json={"section": "projects", "mode": "brief", "entry": projects_entry})
+    assert brief_ok.status_code == 200, f"Step 17 failed: brief status {brief_ok.status_code}"
+    assert "TASK (brief)" in brief_client.chat.completions.create.call_args.kwargs["messages"][1]["content"], (
+        "Step 17 failed: brief task rule not in the prompt"
+    )
+
+    # --- 6. enhance_oneliner 200 flow still intact (achievements, mocked NIM).
+    ach_client = MagicMock()
+    ach_client.chat.completions.create.return_value = _fake_completion(
+        json.dumps({"refinedEntry": {"achdesc": "– Won the national hackathon finals."}})
+    )
+    with patch.object(step9, "_create_nim_client", return_value=ach_client):
+        ach_ok = http.post(url, json={
+            "section": "achievements", "mode": "enhance_oneliner",
+            "entry": {"achtitle": "Hackathon", "achdesc": "Won the national hackathon."},
+        })
+    assert ach_ok.status_code == 200, f"Step 17 failed: achievements enhance_oneliner {ach_ok.status_code}"
+    assert ach_ok.json()["refinedEntry"]["achtitle"] == "Hackathon", (
+        "Step 17 failed: achievements passthrough broken"
+    )
+    assert "TASK (enhance_oneliner)" in ach_client.chat.completions.create.call_args.kwargs["messages"][1]["content"], (
+        "Step 17 failed: enhance_oneliner task rule not in the prompt"
+    )
+
+    print("matrix: 4 sections × exact pairings OK | valid 12/12 construct | invalid 9/9 reject")
+    print("HTTP: education/skills 422 OK | technical+plain_clear 200 with dedicated prompts OK | "
+          "moderate alias + brief OK | guardrails (percent-strip/metric-flag/skill-stack) intact")
+
+
+test_step17_refine_mode_matrix()
