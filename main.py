@@ -83,6 +83,7 @@ from contextlib import asynccontextmanager
 from auth_routes import router as auth_router
 from database import close_database, ensure_indexes
 from resume_routes import router as resume_router
+from sandhaan_routes import router as sandhaan_router
 from vault_routes import router as vault_router
 
 _MAX_PDF_BYTES = 5 * 1024 * 1024
@@ -138,7 +139,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(  # creation of the application.
     title="Karmanometer API",
     description="Resume-to-Job-Description matching and keyword gap analysis API.",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
@@ -172,9 +173,11 @@ app.add_middleware(
 
 # Subphase 2B — Google OAuth auth surface + MongoDB Master Profile Vault.
 # Subphase 2E — per-entry granular resume refinement (POST /api/resume/refine-entry).
+# Phase 3A — Sandhaan job search, skill library & one-click JD save.
 app.include_router(auth_router)
 app.include_router(vault_router)
 app.include_router(resume_router)
+app.include_router(sandhaan_router)
 
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])

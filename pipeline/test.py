@@ -2538,3 +2538,485 @@ def test_step17_refine_mode_matrix():
 
 
 test_step17_refine_mode_matrix()
+
+
+# ===========================================================================
+# Step 18 (Phase 3A): Sandhaan — skillBags on vault save, master skill
+# library, seeded-fallback job search, spam dedupe, Karman match % and
+# one-click save-to-JD-storage. Fully offline: fake motor DB (Step 16
+# pattern) + the _adzuna_search_page network seam + empty ADZUNA_* env.
+# ===========================================================================
+def test_step18_sandhaan_phase3a():
+    import asyncio
+    import copy
+    import os
+    import uuid
+    from unittest.mock import AsyncMock
+
+    import auth_routes
+    import auth_session
+    import sandhaan_routes
+    import vault_store
+    from auth_session import PERSONAL_DETAILS_KEYS
+    from pipeline import sandhaan_engine
+    from pipeline.sandhaan_engine import (
+        SEED_JOBS,
+        aggregate_profile_skills,
+        apply_job_filters,
+        compute_skill_bags,
+        expand_search_query,
+        extract_canonical_skills_from_text,
+        normalize_skill_tags,
+        prune_job_listings,
+        score_job_match,
+        search_skill_library,
+    )
+    from sandhaan_schemas import SandhaanSearchRequest
+
+    print("\n===== STEP 18: SANDHAAN PHASE 3A (SKILL BAGS / LIBRARY / SEARCH / SAVE-JD) =====")
+
+    # --- 1. Zero-hallucination canonical scan -------------------------------
+    scanned = extract_canonical_skills_from_text(
+        "Built REST APIs with FastAPI and MongoDB, deployed on AWS using Docker. "
+        "Go above and beyond the next rest of the team."
+    )
+    assert scanned == ["AWS", "Docker", "FastAPI", "MongoDB", "REST API"], (
+        f"Step 18 failed: canonical scan / prose-homograph guard: {scanned}"
+    )
+    assert "REST API" in extract_canonical_skills_from_text("worked with REST APIs daily"), (
+        "Step 18 failed: 'REST APIs' plural phrase not mapped to REST API"
+    )
+
+    # --- 2. Per-entry skillBags extraction (the four narrative sections) ----
+    exp_id, proj_id, por_id, ach_id = (str(uuid.uuid4()) for _ in range(4))
+    sample_vault = {
+        "personalDetails": {key: f"value-{i}" for i, key in enumerate(PERSONAL_DETAILS_KEYS)},
+        "experiences": [{
+            "vault_id": exp_id, "jobtitle": "Backend Developer", "employer": "Acme",
+            "jobdescription": "Built REST APIs with FastAPI and MongoDB, deployed on AWS with Docker.",
+        }],
+        "projects": [{
+            "vault_id": proj_id, "projecttitle": "Chat App",
+            "skillstack": ["mysql", "power bi"],
+            "projectdescription": "Realtime chat with Node.js and Redis.",
+        }],
+        "responsibilities": [{
+            "vault_id": por_id, "position": "Tech Lead", "organisation": "Coding Club",
+            "posdescription": "Organised hackathons using Git and GitHub.",
+        }],
+        "achievements": [{
+            "vault_id": ach_id, "achtitle": "Hackathon Winner",
+            "achdesc": "Built a prototype on TensorFlow.",
+        }],
+        "technicalSkills": [{"category": "Languages", "skillList": ["python", "sql"]}],
+    }
+    bags = compute_skill_bags(sample_vault)
+    assert bags.get(exp_id) == ["AWS", "Docker", "FastAPI", "MongoDB", "REST API"], (
+        f"Step 18 failed: experiences bag: {bags.get(exp_id)}"
+    )
+    assert bags.get(proj_id) == ["MySQL", "Node.js", "Power BI", "Redis"], (
+        f"Step 18 failed: projects bag (skillstack + text scan): {bags.get(proj_id)}"
+    )
+    assert bags.get(por_id) == ["Git", "GitHub"], f"Step 18 failed: POR bag: {bags.get(por_id)}"
+    assert bags.get(ach_id) == ["TensorFlow"], f"Step 18 failed: achievements bag: {bags.get(ach_id)}"
+    assert all(bag == sorted(bag, key=str.lower) for bag in bags.values()), (
+        "Step 18 failed: skill bags not sorted"
+    )
+    aggregated = aggregate_profile_skills({**sample_vault, "skillBags": bags})
+    aggregated_lower = {s.lower() for s in aggregated}
+    assert {"python", "sql", "fastapi"} <= aggregated_lower, (
+        f"Step 18 failed: aggregate missing technicalSkills or bag skills: {aggregated}"
+    )
+    assert len(aggregated) == len(aggregated_lower), (
+        "Step 18 failed: aggregate not deduplicated"
+    )
+
+    # --- 3. Master skill library + normalization -----------------------------
+    assert "Power BI" in search_skill_library("pow"), "Step 18 failed: prefix search 'pow'"
+    assert "Node.js" in search_skill_library("nodejs"), "Step 18 failed: 'nodejs' -> Node.js"
+    assert "Tailwind CSS" in search_skill_library("tailwind"), "Step 18 failed: 'tailwind'"
+    top = search_skill_library("", 5)
+    assert len(top) == 5 and top == sorted(top, key=str.lower), (
+        "Step 18 failed: empty-query library not alphabetical/capped"
+    )
+    assert normalize_skill_tags(["python, java", "fastAPI", "FASTAPI", "power bi"]) == [
+        "Python", "Java", "FastAPI", "Power BI",
+    ], "Step 18 failed: tag normalization"
+
+    # --- 4. Query expansion ---------------------------------------------------
+    react_tokens = expand_search_query("React Dev", [])
+    assert "React" in react_tokens and "Frontend" in react_tokens, (
+        f"Step 18 failed: react dev expansion: {react_tokens}"
+    )
+    assert expand_search_query("", ["Python", "React"]) == ["Python", "React"], (
+        "Step 18 failed: blank-query active-skill blending"
+    )
+
+    # --- 5. Seeded fallback dataset sanity (25+, clean, realistic) -------------
+    assert len(SEED_JOBS) >= 25, f"Step 18 failed: only {len(SEED_JOBS)} seeded jobs"
+    locations = " | ".join(job["location"] for job in SEED_JOBS)
+    for city in ("Bengaluru", "Hyderabad", "Pune", "Mumbai", "Delhi NCR", "Remote"):
+        assert city in locations, f"Step 18 failed: seeded dataset missing {city}"
+    job_types = {job["jobType"] for job in SEED_JOBS}
+    assert "Internship" in job_types and "Full-time" in job_types, (
+        "Step 18 failed: seeded dataset missing internship/full-time coverage"
+    )
+    for job in SEED_JOBS:
+        assert job["company"] and job["title"] and job["description"], (
+            f"Step 18 failed: incomplete seed listing {job['id']}"
+        )
+        assert job["source"] == "seeded_fallback", "Step 18 failed: seed source flag"
+        assert job["salaryDisplay"].startswith("₹") and "L" in job["salaryDisplay"], (
+            f"Step 18 failed: seed salary display {job['salaryDisplay']}"
+        )
+        assert job["postedAt"], "Step 18 failed: seed postedAt timestamp"
+
+    # --- 6. Spam & duplicate pruning ------------------------------------------
+    synthetic = [
+        {"id": "1", "title": "SDE", "company": "Acme", "location": "Pune",
+         "description": "Python role", "postedDaysAgo": 2, "source": "x"},
+        {"id": "2", "title": "sde", "company": "ACME", "location": "Pune",
+         "description": "Python role", "postedDaysAgo": 1, "source": "x"},
+        {"id": "3", "title": "Work", "company": "", "location": "Pune",
+         "description": "Python", "postedDaysAgo": 1, "source": "x"},
+        {"id": "4", "title": "Job", "company": "SpamCo", "location": "Pune",
+         "description": "Earn money online via telegram", "postedDaysAgo": 1, "source": "x"},
+        {"id": "5", "title": "Old", "company": "OldCo", "location": "Pune",
+         "description": "Java", "postedDaysAgo": 120, "source": "x"},
+        {"id": "6", "title": "Good", "company": "GoodCo", "location": "Pune",
+         "description": "Java and SQL", "postedDaysAgo": 3, "source": "x"},
+    ]
+    pruned = prune_job_listings(synthetic)
+    assert [job["id"] for job in pruned] == ["1", "6"], (
+        f"Step 18 failed: pruning kept {[job['id'] for job in pruned]} (want ['1','6'])"
+    )
+    assert len(prune_job_listings(SEED_JOBS)) == len(SEED_JOBS), (
+        "Step 18 failed: seeded dataset itself is not spam/duplicate-free"
+    )
+
+    # --- 7. Karman match scoring + sourceVaultEntries --------------------------
+    karman_job = {
+        "title": "Backend Engineer",
+        "description": "Python, FastAPI, MongoDB, Docker, AWS",
+    }
+    partial = score_job_match(
+        karman_job, ["Python", "FastAPI", "MongoDB"],
+        {exp_id: ["AWS", "Docker", "FastAPI", "MongoDB", "REST API"]},
+        {exp_id: "Backend Developer"},
+    )
+    assert partial["matchScore"] == 60, f"Step 18 failed: matchScore {partial['matchScore']} != 60"
+    assert set(partial["matchedSkills"]) == {"Python", "FastAPI", "MongoDB"}, (
+        f"Step 18 failed: matchedSkills {partial['matchedSkills']}"
+    )
+    assert "Docker" in partial["missingSkills"] and "AWS" in partial["missingSkills"], (
+        "Step 18 failed: missingSkills incomplete"
+    )
+    assert partial["sourceVaultEntries"] == [exp_id], (
+        f"Step 18 failed: sourceVaultEntries {partial['sourceVaultEntries']}"
+    )
+    assert partial["sourceVaultEntryLabels"] == ["Backend Developer"], (
+        "Step 18 failed: sourceVaultEntryLabels"
+    )
+    full = score_job_match(karman_job, ["Python", "FastAPI", "MongoDB", "Docker", "AWS"])
+    assert full["matchScore"] == 100 and full["missingSkills"] == [], (
+        "Step 18 failed: full-coverage matchScore"
+    )
+
+    # --- 8. minMatchScore (80%+) filtering + salaryMinLpa filter ---------------
+    four_of_five = {
+        "title": "Backend Engineer",
+        "description": "Python, FastAPI, MongoDB, Docker, AWS",
+        "matchScore": 80, "salaryMaxLpa": 10.0, "postedDaysAgo": 1,
+        "experienceLevel": "mid", "workMode": "Hybrid", "jobType": "Full-time",
+        "location": "Pune",
+    }
+    three_of_five = {**four_of_five, "matchScore": 60}
+    toggle_on = SandhaanSearchRequest(minMatchScore=80)
+    kept = apply_job_filters([four_of_five, three_of_five], toggle_on)
+    assert len(kept) == 1 and kept[0]["matchScore"] == 80, (
+        "Step 18 failed: 80%+ toggle did not filter the 60% job"
+    )
+    salary_jobs = apply_job_filters(
+        [{"salaryMaxLpa": 60.0}, {"salaryMaxLpa": 20.0}, {"salaryMaxLpa": 55.0}],
+        SandhaanSearchRequest(salaryMinLpa=40),
+    )
+    assert len(salary_jobs) == 2, "Step 18 failed: salaryMinLpa filter"
+
+    # --- 9. Adzuna provider seam: missing keys / upstream failure -> seeds -----
+    with patch.dict(os.environ, {"ADZUNA_APP_ID": "", "ADZUNA_APP_KEY": "", "ADZUNA_COUNTRY": "in"}):
+        assert sandhaan_engine.adzuna_configured() is False, (
+            "Step 18 failed: adzuna_configured with empty keys"
+        )
+        jobs, provider = asyncio.run(sandhaan_engine.fetch_job_listings(what="react"))
+        assert provider == "seeded_fallback" and len(jobs) == len(SEED_JOBS), (
+            "Step 18 failed: unconfigured provider did not fall back to seeds"
+        )
+    with patch.dict(os.environ, {"ADZUNA_APP_ID": "test-id", "ADZUNA_APP_KEY": "test-key",
+                                 "ADZUNA_COUNTRY": "in"}):
+        assert sandhaan_engine.adzuna_configured() is True, (
+            "Step 18 failed: adzuna_configured with both keys"
+        )
+        # Upstream failure (rate limit / error / None) -> seamless seed fallback.
+        with patch.object(sandhaan_engine, "_adzuna_search_page",
+                          new=AsyncMock(return_value=None)):
+            jobs, provider = asyncio.run(sandhaan_engine.fetch_job_listings(what="react"))
+            assert provider == "seeded_fallback" and jobs, (
+                "Step 18 failed: upstream failure did not fall back to seeds"
+            )
+        # Healthy upstream -> normalized Adzuna cards.
+        fake_adzuna = [{
+            "id": "az-1", "title": "React Developer",
+            "company": {"display_name": "Acme Corp"},
+            "location": {"display_name": "Bengaluru"},
+            "description": "React and TypeScript role with REST APIs.",
+            "salary_min": 800000, "salary_max": 1400000,
+            "created": "2026-12-18T00:00:00Z", "contract_time": "full_time",
+        }]
+        normalized = [sandhaan_engine._normalize_adzuna_job(item) for item in fake_adzuna]
+        with patch.object(sandhaan_engine, "_adzuna_search_page",
+                          new=AsyncMock(return_value=normalized)):
+            jobs, provider = asyncio.run(sandhaan_engine.fetch_job_listings(what="react"))
+            assert provider == "adzuna" and len(jobs) == 1, "Step 18 failed: adzuna provider"
+            card = jobs[0]
+            assert card["source"] == "adzuna" and card["company"] == "Acme Corp", (
+                "Step 18 failed: adzuna normalization"
+            )
+            assert card["salaryMinLpa"] == 8.0 and card["salaryMaxLpa"] == 14.0, (
+                f"Step 18 failed: adzuna LPA conversion {card}"
+            )
+            assert card["jobType"] == "Full-time", "Step 18 failed: adzuna jobType mapping"
+
+    # --- 10. HTTP contract (fake MongoDB + mocked Google verify — Step 16 pattern)
+    google_payload = {
+        "sub": "google-sub-ada-sandhaan", "email": "ada@example.com",
+        "given_name": "Ada", "family_name": "Lovelace", "name": "Ada Lovelace", "picture": "",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        fake_doc_store[uid] = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        return MagicMock(modified_count=1)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+
+    guest = TestClient(app)  # no session cookie — the guest search surface.
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(sandhaan_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        # 10a. Guest gates: search works, profile-skills / save-jd are 401.
+        guest_search = guest.post("/api/sandhaan/search", json={"query": "react"})
+        assert guest_search.status_code == 200, (
+            f"Step 18 failed: guest search {guest_search.status_code}: {guest_search.text}"
+        )
+        guest_body = guest_search.json()
+        assert guest_body["provider"] == "seeded_fallback" and guest_body["jobs"], (
+            "Step 18 failed: guest search shape"
+        )
+        assert all(job["source"] == "seeded_fallback" for job in guest_body["jobs"]), (
+            "Step 18 failed: guest search source flag"
+        )
+        assert all(job["sourceVaultEntries"] == [] for job in guest_body["jobs"]), (
+            "Step 18 failed: guest search leaked vault context"
+        )
+        assert guest.get("/api/sandhaan/profile-skills").status_code == 401, (
+            "Step 18 failed: unauthenticated profile-skills not 401"
+        )
+        assert guest.post("/api/sandhaan/save-jd", json={"job": {"title": "X"}}).status_code == 401, (
+            "Step 18 failed: unauthenticated save-jd not 401"
+        )
+        # 10b. Public skill library + normalize endpoints (no auth needed).
+        lib = guest.get("/api/skills/library", params={"q": "react"})
+        assert lib.status_code == 200 and "React" in lib.json()["results"], (
+            f"Step 18 failed: skill library {lib.status_code}: {lib.text}"
+        )
+        lib_capped = guest.get("/api/skills/library", params={"q": "", "limit": 5})
+        assert len(lib_capped.json()["results"]) == 5, "Step 18 failed: library limit"
+        norm = guest.post("/api/skills/normalize",
+                          json={"tags": ["python, java", "fastAPI", "FASTAPI"]})
+        assert norm.status_code == 200 and norm.json()["tags"] == ["Python", "Java", "FastAPI"], (
+            f"Step 18 failed: normalize endpoint {norm.status_code}: {norm.text}"
+        )
+
+        client_login = TestClient(app)
+        login_res = client_login.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login_res.status_code == 200, f"Step 18 failed: login {login_res.status_code}"
+
+        # 10c. PUT /api/vault auto-generates the hidden skillBags map — and a
+        # client-injected skillBags/profileSkills is DROPPED (server recomputes).
+        put_body = {
+            "personalDetails": {key: f"value-{i}" for i, key in enumerate(PERSONAL_DETAILS_KEYS)},
+            "education": [{
+                "vault_id": str(uuid.uuid4()), "organisation": "IIT", "degree": "B.Tech",
+                "edudescription": "B.Tech CSE.",
+            }],
+            "experiences": [{
+                "vault_id": exp_id, "jobtitle": "Backend Developer", "employer": "Acme",
+                "jobdescription": "Built REST APIs with FastAPI and MongoDB, deployed on AWS with Docker.",
+            }],
+            "projects": [{
+                "vault_id": proj_id, "projecttitle": "Chat App",
+                "skillstack": ["mysql", "power bi"],
+                "projectdescription": "Realtime chat with Node.js and Redis.",
+            }],
+            "responsibilities": [{
+                "vault_id": por_id, "position": "Tech Lead", "organisation": "Coding Club",
+                "posdescription": "Organised hackathons using Git and GitHub.",
+            }],
+            "achievements": [{
+                "vault_id": ach_id, "achtitle": "Hackathon Winner",
+                "achdesc": "Built a prototype on TensorFlow.",
+            }],
+            "technicalSkills": [{"category": "Languages", "skillList": ["python", "sql"]}],
+            "skillBags": {"hacked-id": ["FakeSkill"]},
+            "profileSkills": ["Injected"],
+        }
+        put = client_login.put("/api/vault", json=put_body)
+        assert put.status_code == 200, f"Step 18 failed: PUT vault {put.status_code}: {put.text}"
+        put_vault = put.json()["vault"]
+        assert put_vault["skillBags"][exp_id] == ["AWS", "Docker", "FastAPI", "MongoDB", "REST API"], (
+            f"Step 18 failed: PUT skillBags: {put_vault.get('skillBags')}"
+        )
+        assert "hacked-id" not in put_vault["skillBags"], (
+            "Step 18 failed: client-injected skillBags survived"
+        )
+        get_vault = client_login.get("/api/vault").json()["vault"]
+        assert get_vault["skillBags"][proj_id] == ["MySQL", "Node.js", "Power BI", "Redis"], (
+            "Step 18 failed: GET skillBags persistence"
+        )
+        assert "Python" in get_vault["profileSkills"] and "TensorFlow" in get_vault["profileSkills"], (
+            "Step 18 failed: GET profileSkills read-only field"
+        )
+        assert put.json()["completion"] == 100, (
+            "Step 18 failed: skillBags changed the completion math"
+        )
+
+        # 10d. profile-skills: aggregated + backfilled=True for a legacy doc.
+        profile = client_login.get("/api/sandhaan/profile-skills").json()
+        assert profile["backfilled"] is False and profile["entries"] == 4, (
+            f"Step 18 failed: profile-skills shape {profile}"
+        )
+        assert "FastAPI" in profile["skills"] and "SQL" in profile["skills"], (
+            "Step 18 failed: profile-skills aggregation"
+        )
+        fake_doc_store[google_payload["sub"]].pop("skillBags", None)
+        backfill = client_login.get("/api/sandhaan/profile-skills").json()
+        assert backfill["backfilled"] is True and "FastAPI" in backfill["skills"], (
+            f"Step 18 failed: skillBags backfill {backfill}"
+        )
+        assert "skillBags" in fake_doc_store[google_payload["sub"]], (
+            "Step 18 failed: backfill not persisted to the stored document"
+        )
+
+        # 10e. Authenticated search — Karman match + sourceVaultEntries context.
+        search = client_login.post("/api/sandhaan/search", json={
+            "query": "FastAPI",
+            "activeSkills": ["Python", "FastAPI", "MongoDB", "Docker", "AWS"],
+        })
+        assert search.status_code == 200, f"Step 18 failed: search {search.status_code}"
+        search_body = search.json()
+        assert search_body["provider"] == "seeded_fallback"
+        darwinbox = [job for job in search_body["jobs"] if job["company"] == "Darwinbox"]
+        assert darwinbox, "Step 18 failed: FastAPI query did not return the Darwinbox job"
+        card = darwinbox[0]
+        assert card["matchScore"] > 0 and card["matchedSkills"], (
+            f"Step 18 failed: Karman scoring empty for {card}"
+        )
+        assert card["missingSkills"], "Step 18 failed: missingSkills empty"
+        assert exp_id in card["sourceVaultEntries"], (
+            f"Step 18 failed: sourceVaultEntries missing the vault entry: {card}"
+        )
+        assert "Backend Developer" in card["sourceVaultEntryLabels"], (
+            "Step 18 failed: sourceVaultEntryLabels"
+        )
+
+        # 10f. The 80%+ toggle over HTTP — every returned job scores >= 80 and
+        # the single-skill 'Agile' JD (CRED PM role) surfaces at 100.
+        toggle = client_login.post("/api/sandhaan/search", json={
+            "activeSkills": ["Agile"], "minMatchScore": 80,
+        })
+        assert toggle.status_code == 200, f"Step 18 failed: toggle search {toggle.status_code}"
+        toggle_jobs = toggle.json()["jobs"]
+        assert all(job["matchScore"] >= 80 for job in toggle_jobs), (
+            "Step 18 failed: 80%+ toggle returned a lower-scoring job"
+        )
+        cred = [job for job in toggle_jobs if job["company"] == "CRED"]
+        assert cred and cred[0]["matchScore"] == 100, (
+            f"Step 18 failed: CRED Agile job not at 100: {toggle_jobs}"
+        )
+
+        # 10g. One-click save-jd: save, dedupe bump, and availability in the
+        # regular JD bucket (GET /api/vault savedJDs) + 400 empty card.
+        job_card = {
+            "id": "seed-004", "title": "Backend Engineer - Python/FastAPI",
+            "company": "Darwinbox", "location": "Hyderabad, TS",
+            "salaryDisplay": "₹14L - ₹22L",
+            "description": "Build HR-tech APIs with FastAPI, MongoDB and Redis.",
+        }
+        saved = client_login.post("/api/sandhaan/save-jd", json={"job": job_card})
+        assert saved.status_code == 200, f"Step 18 failed: save-jd {saved.status_code}: {saved.text}"
+        saved_jds = saved.json()["savedJDs"]
+        assert len(saved_jds) == 1 and saved_jds[0]["title"] == job_card["title"], (
+            "Step 18 failed: save-jd shape"
+        )
+        assert saved_jds[0]["company"] == "Darwinbox" and "FastAPI" in saved_jds[0]["text"], (
+            "Step 18 failed: save-jd composed text"
+        )
+        first_id = saved_jds[0]["id"]
+        bumped = client_login.post("/api/sandhaan/save-jd", json={"job": job_card})
+        bumped_jds = bumped.json()["savedJDs"]
+        assert len(bumped_jds) == 1 and bumped_jds[0]["id"] == first_id, (
+            "Step 18 failed: identical job card did not bump-to-top"
+        )
+        assert client_login.post(
+            "/api/sandhaan/save-jd", json={"job": {"title": "  ", "description": ""}}
+        ).status_code == 400, "Step 18 failed: empty job card not 400"
+        vault_jds = client_login.get("/api/vault").json()["vault"]["savedJDs"]
+        assert any(item["id"] == first_id for item in vault_jds), (
+            "Step 18 failed: saved Sandhaan JD not visible in the regular savedJDs bucket"
+        )
+
+    print("scan+bags: 4 sections canonical-extracted & sorted | library/normalize OK | "
+          "expansion OK | seeds 31 clean | pruning 6->2 | Karman 60/100 + sourceVaultEntries OK")
+    print("HTTP: guest search 200 (seeded_fallback) / 401 gates OK | library+normalize OK | "
+          "PUT skillBags + injected-key drop OK | backfill OK | 80%+ toggle OK | save-jd bump/400 OK")
+
+
+test_step18_sandhaan_phase3a()

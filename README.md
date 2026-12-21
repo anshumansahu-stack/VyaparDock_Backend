@@ -1,0 +1,100 @@
+# VyaparDock Backend
+
+FastAPI backend for VyaparDock — resume-to-JD analysis (Karman-o-Meter), the
+Google-OAuth Master Profile Vault (MongoDB / motor), Garud AI draft &
+refinement (NVIDIA NIM), and the Phase 3A **Sandhaan** job-search surface
+(skill bags, master skill library, Adzuna + seeded fallback search, Karman
+job reranking, one-click save-to-JD).
+
+## Directory tree
+
+```text
+VyaparDock_Backend/
+├── main.py                     # FastAPI entry point — routers, /health, /analyse
+│                               #   (+ /karman_o_meter, /api/karman_o_meter),
+│                               #   /generate-resume-draft; .env + sys.path anchors
+├── database.py                 # Lazy async motor singleton, index bootstrap, 503
+│                               #   degradation when MONGODB_URI is missing
+├── auth_session.py             # Google id_token verification, HS256 session JWT,
+│                               #   vyapar_session cookie, get_current_user dependency
+├── auth_routes.py              # POST /api/auth/google · GET /api/auth/me ·
+│                               #   POST /api/auth/logout
+├── auth_vault_schemas.py       # Pydantic contracts: auth, vault payload/response,
+│                               #   project ingest, quickcraft auto-select,
+│                               #   refine-entry, artifact-bucket models
+├── vault_store.py              # master_vault sanitize + completion model + the
+│                               #   10-slot artifact buckets (savedJDs / savedResumes /
+│                               #   savedCoverLetters — max-10 FIFO, dedupe/bump)
+├── vault_routes.py             # GET/PUT /api/vault (PUT auto-computes the hidden
+│                               #   per-entry skillBags), project ingest, quickcraft
+│                               #   auto-select, 4 artifact endpoints
+├── resume_routes.py            # POST /api/resume/refine-entry (FINAL v2.1 matrix)
+├── sandhaan_routes.py          # Phase 3A: GET /api/sandhaan/profile-skills,
+│                               #   GET /api/skills/library, POST /api/skills/normalize,
+│                               #   POST /api/sandhaan/search, POST /api/sandhaan/save-jd
+├── sandhaan_schemas.py         # Phase 3A Pydantic contracts (search request/job card/
+│                               #   response, profile-skills, library, normalize, save-jd)
+├── requirements.txt            # Pinned runtime dependencies (httpx optional — the
+│                               #   engine falls back to httpx2, then to seeded data)
+├── .env.example                # Committable template (NIM, MongoDB, Google OAuth,
+│                               #   JWT, ADZUNA_*); copy to .env (git-ignored)
+├── render.yaml                 # Render Blueprint (uvicorn main:app)
+├── CHANGELOG.md                # Full change history (house format)
+├── test_api.py                 # Self-contained TestClient suite for the v1 surface
+└── pipeline/
+    ├── step1_pdfExtractor.py   # Multi-stage PDF text extraction fallback chain
+    ├── step2_textCleaner.py    # Clause-aware text cleaning
+    ├── step3_scorer.py         # Cosine / coverage scoring (APPROVED_SKILLS)
+    ├── step4_keywordGap.py     # Keyword & skill gap analysis
+    ├── step5_schemas.py        # Analyse/draft response schemas
+    ├── step6_resumeGenerator.py# NVIDIA NIM grounded draft + canonical skill-tag
+    │                           #   sanitizer family (canonicalTags.json casing)
+    ├── step7_projectIngest.py  # Garud README/proof project ingestion
+    ├── step8_quickcraftAutoSelect.py  # Garud JD auto-select for QuickCraft
+    ├── step9_entryRefiner.py   # Per-entry granular refinement
+    ├── sandhaan_engine.py      # Phase 3A engine: skillBags extractor, master skill
+    │                           #   library, role-alias query expansion, 31 seeded
+    │                           #   Indian jobs, Adzuna connector (graceful fallback),
+    │                           #   spam/dedupe pruner, Karman job scorer, search pipeline
+    ├── test.py                 # Sequential Steps 1–18 test suite (run in vyapardock_env)
+    ├── skillWords/
+    │   ├── canonicalTags.json  # Canonical lowercase-key → industry-casing dictionary
+    │   ├── taxonomy.json       # Skill taxonomy
+    │   ├── skill_terms.json    # Approved skill terms (step3)
+    │   ├── skill_terms_extra.json  # Tool-noun extensions (step3)
+    │   └── wordCheck.py        # Skill-term helper
+    └── testcv/                 # Sample resume PDFs used by the test suite
+```
+
+## Running
+
+```powershell
+# from VyaparDock_Backend/
+.\vyapardock_env\Scripts\Activate.ps1   # or activate however you prefer
+uvicorn main:app --reload                # http://localhost:8000/docs
+
+# tests (Steps 1–18, fully offline — fake motor DB + mocked NIM/Google seams)
+.\vyapardock_env\Scripts\python.exe pipeline\test.py
+.\vyapardock_env\Scripts\python.exe test_api.py
+```
+
+## Configuration (`.env`, see `.env.example`)
+
+| Variable | Purpose |
+| --- | --- |
+| `NVIDIA_API_KEY` (+`NVIDIA_BASE_URL`/`NVIDIA_RESUME_MODEL`/`NVIDIA_FALLBACK_MODEL`) | Garud AI draft / ingest / auto-select / refine |
+| `MONGODB_URI` / `MONGODB_DB_NAME` | Master Profile Vault + auth (rest of the API runs without it) |
+| `GOOGLE_CLIENT_ID` / `JWT_SECRET_KEY` (+cookie tuning) | Google OAuth + session cookie |
+| `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` / `ADZUNA_COUNTRY` | Optional live job search — missing keys fall back seamlessly to the seeded Indian dataset |
+| `ALLOWED_ORIGINS` / `FRONTEND_ORIGIN` | Extra CORS origins |
+
+## Key API surface
+
+- `POST /analyse` · `/karman_o_meter` · `/api/karman_o_meter` — resume-vs-JD analysis
+- `POST /generate-resume-draft` (+ `/api/` alias) — grounded AI resume draft/refinement
+- `POST /api/auth/google` · `GET /api/auth/me` · `POST /api/auth/logout`
+- `GET/PUT /api/vault` — Master Profile Vault (PUT auto-extracts hidden `skillBags`; GET adds the read-only `profileSkills`)
+- `POST /api/vault/projects/ingest` · `POST /api/vault/quickcraft/auto-select`
+- `POST /api/vault/artifacts/jd|resume|cover-letter` · `DELETE /api/vault/artifacts/{bucket}/{id}`
+- `POST /api/resume/refine-entry`
+- **Phase 3A (Sandhaan):** `GET /api/sandhaan/profile-skills` · `GET /api/skills/library` · `POST /api/skills/normalize` · `POST /api/sandhaan/search` · `POST /api/sandhaan/save-jd`

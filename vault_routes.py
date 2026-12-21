@@ -33,6 +33,7 @@ from auth_vault_schemas import (
     VaultResponse,
 )
 from database import get_database
+from pipeline.sandhaan_engine import aggregate_profile_skills, compute_skill_bags
 from pipeline.step6_resumeGenerator import (
     ResumeGeneratorConfigError,
     ResumeGeneratorUpstreamError,
@@ -75,6 +76,10 @@ async def get_vault(user: Dict[str, Any] = Depends(get_current_user)) -> VaultRe
     # buckets alongside the 7 core profile sections (additive; completion is
     # computed on the profile sections only).
     response_vault = {**vault, **sanitize_artifact_buckets(vault)}
+    # Phase 3A — clean READ-ONLY aggregated skill list for the /vault UI
+    # (technicalSkills + every skillBags value); the raw skillBags map rides
+    # along in the stored document but the form never reads it.
+    response_vault["profileSkills"] = aggregate_profile_skills(vault)
     return VaultResponse(
         vault=response_vault, completion=completion, band=completion_band(completion)
     )
@@ -92,6 +97,13 @@ async def put_vault(
     # wipes JD / resume / cover-letter storage.
     stored_doc = await fetch_vault_document(str(user["google_sub"]))
     cleaned.update(sanitize_artifact_buckets(stored_doc or {}))
+    # Phase 3A — automatic hidden per-entry skillBags extraction across the
+    # four narrative sections (experiences / projects / responsibilities /
+    # achievements). Added AFTER sanitize_vault_payload so its strict 7-key
+    # output contract (Step 16 invariant) is untouched; VaultPayload drops
+    # any inbound skillBags/profileSkills keys, so the map is always freshly
+    # recomputed server-side — never client-influenced.
+    cleaned["skillBags"] = compute_skill_bags(cleaned)
     stored = await save_vault_document(str(user["google_sub"]), cleaned)
     completion = compute_completion(stored)
     return VaultResponse(vault=stored, completion=completion, band=completion_band(completion))
