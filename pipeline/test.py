@@ -2573,6 +2573,12 @@ def test_step18_sandhaan_phase3a():
     )
     from sandhaan_schemas import SandhaanSearchRequest
 
+    # Phase 3B fixture (one line, necessary): the real .env now carries a live
+    # JOOBLE_API_KEY, and Step 18's provider assertions expect the seeded
+    # fallback with NO network calls. Step 19 controls the Jooble env itself
+    # via patch.dict (which always restores), so this stays scoped to Step 18.
+    os.environ["JOOBLE_API_KEY"] = ""
+
     print("\n===== STEP 18: SANDHAAN PHASE 3A (SKILL BAGS / LIBRARY / SEARCH / SAVE-JD) =====")
 
     # --- 1. Zero-hallucination canonical scan -------------------------------
@@ -3020,3 +3026,209 @@ def test_step18_sandhaan_phase3a():
 
 
 test_step18_sandhaan_phase3a()
+
+
+# ===========================================================================
+# Step 19 (Phase 3B): Jooble provider + on-demand LAZY TTL cache. Fully
+# offline: the _jooble_search network seam is mocked and JOOBLE_* /
+# SANDHAAN_CACHE_TTL_SECONDS are controlled via patch.dict (always restored).
+# ===========================================================================
+def test_step19_sandhaan_jooble_lazy_cache():
+    import asyncio
+    import os
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    from pipeline import sandhaan_engine
+    from pipeline.sandhaan_engine import (
+        SANDHAAN_CACHE_TTL_DEFAULT,
+        SANDHAAN_CACHE_TTL_MAX,
+        SANDHAAN_CACHE_TTL_MIN,
+        _normalize_jooble_job,
+        _jooble_salary_fields,
+        _search_cache_key,
+        clear_job_search_cache,
+        jooble_configured,
+        run_sandhaan_search,
+        sandhaan_cache_ttl_seconds,
+    )
+    from sandhaan_schemas import SandhaanSearchRequest, SandhaanSearchResponse
+
+    print("\n===== STEP 19: SANDHAAN PHASE 3B (JOOBLE PROVIDER + LAZY TTL CACHE) =====")
+
+    fake_raw_jobs = [
+        {"title": "React Frontend Engineer", "company": "Acme Corp",
+         "location": "Bengaluru", "snippet": "Build UIs with React, TypeScript and REST APIs.",
+         "salary": "800000 - 1400000 per year", "type": "full-time",
+         "jobUrl": "https://example.jobs/acme-react"},
+        {"title": "Senior Python Backend Developer", "company": "Globex",
+         "location": "Remote", "snippet": "Django and PostgreSQL APIs.",
+         "salary": "₹18,00,000 - ₹26,00,000", "type": "permanent",
+         "link": "https://example.jobs/globex-python"},
+        {"title": "Data Intern", "company": "Initech",
+         "location": "Pune", "snippet": "SQL and Excel dashboards.",
+         "salary": "", "type": "internship", "jobUrl": ""},
+    ]
+
+    # --- 1. TTL helper: 1800 default + 900-3600 clamp + malformed fallback ---
+    with patch.dict(os.environ):
+        os.environ.pop("SANDHAAN_CACHE_TTL_SECONDS", None)
+        assert sandhaan_cache_ttl_seconds() == SANDHAAN_CACHE_TTL_DEFAULT == 1800, (
+            "Step 19 failed: default TTL != 1800"
+        )
+        os.environ["SANDHAAN_CACHE_TTL_SECONDS"] = "600"
+        assert sandhaan_cache_ttl_seconds() == SANDHAAN_CACHE_TTL_MIN == 900, (
+            "Step 19 failed: sub-900 TTL not clamped"
+        )
+        os.environ["SANDHAAN_CACHE_TTL_SECONDS"] = "99999"
+        assert sandhaan_cache_ttl_seconds() == SANDHAAN_CACHE_TTL_MAX == 3600, (
+            "Step 19 failed: over-3600 TTL not clamped"
+        )
+        os.environ["SANDHAAN_CACHE_TTL_SECONDS"] = "2000"
+        assert sandhaan_cache_ttl_seconds() == 2000, "Step 19 failed: in-range TTL"
+        os.environ["SANDHAAN_CACHE_TTL_SECONDS"] = "banana"
+        assert sandhaan_cache_ttl_seconds() == 1800, "Step 19 failed: malformed TTL fallback"
+        os.environ.pop("JOOBLE_API_KEY", None)
+        assert jooble_configured() is False, "Step 19 failed: jooble_configured without key"
+        os.environ["JOOBLE_API_KEY"] = "test-jooble-key"
+        assert jooble_configured() is True, "Step 19 failed: jooble_configured with key"
+
+    # --- 2. Cache key normalization (case / whitespace insensitive) -----------
+    assert _search_cache_key("  React   Dev ", " Bengaluru ") == _search_cache_key(
+        "react dev", "bengaluru"
+    ), "Step 19 failed: cache key normalization"
+    assert _search_cache_key("react", "") != _search_cache_key("react", "pune"), (
+        "Step 19 failed: location must split cache keys"
+    )
+
+    # --- 3. Jooble normalization (salary LPA / type / applyUrl / work mode) ---
+    card = _normalize_jooble_job(fake_raw_jobs[0], 0)
+    assert card["source"] == "jooble" and card["id"] == "jooble-001", "Step 19 failed: jooble card basics"
+    assert card["salaryMinLpa"] == 8.0 and card["salaryMaxLpa"] == 14.0, (
+        f"Step 19 failed: jooble LPA conversion {card}"
+    )
+    assert card["salaryDisplay"] == "₹8L - ₹14L", "Step 19 failed: jooble salary display"
+    assert card["jobType"] == "Full-time" and card["workMode"] == "On-site", (
+        "Step 19 failed: jooble type/workMode"
+    )
+    assert card["applyUrl"] == "https://example.jobs/acme-react", "Step 19 failed: jobUrl mapping"
+    card2 = _normalize_jooble_job(fake_raw_jobs[1], 1)
+    assert card2["salaryMinLpa"] == 18.0 and card2["salaryMaxLpa"] == 26.0, (
+        "Step 19 failed: ₹-formatted LPA conversion"
+    )
+    assert card2["workMode"] == "Remote" and card2["experienceLevel"] == "senior", (
+        "Step 19 failed: remote/senior inference"
+    )
+    assert card2["applyUrl"] == "https://example.jobs/globex-python", (
+        "Step 19 failed: 'link' fallback for applyUrl"
+    )
+    card3 = _normalize_jooble_job(fake_raw_jobs[2], 2)
+    assert card3["jobType"] == "Internship" and card3["experienceLevel"] == "entry", (
+        "Step 19 failed: internship mapping"
+    )
+    assert card3["salaryMinLpa"] == 0.0 and card3["salaryDisplay"] == "", (
+        "Step 19 failed: empty salary guard"
+    )
+    assert _jooble_salary_fields("Negotiable")[0] == 0.0, (
+        "Step 19 failed: non-numeric salary guard"
+    )
+
+    # --- 4. On-demand LAZY cache: one Jooble call, every toggle served free ---
+    clear_job_search_cache()
+    env_block = {
+        "JOOBLE_API_KEY": "test-jooble-key",
+        "ADZUNA_APP_ID": "",
+        "ADZUNA_APP_KEY": "",
+        "SANDHAAN_CACHE_TTL_SECONDS": "1800",
+    }
+    with patch.dict(os.environ, env_block):
+        # The single network seam: an AsyncMock returning the raw Jooble job
+        # list and counting every invocation (the cache contract is the count).
+        seam = AsyncMock(return_value=fake_raw_jobs)
+        with patch.object(sandhaan_engine, "_jooble_search", new=seam):
+            first = asyncio.run(run_sandhaan_search(
+                SandhaanSearchRequest(query="React", location="Bengaluru")
+            ))
+            assert seam.call_count == 1, "Step 19 failed: first search must fetch once"
+            assert first["provider"] == "jooble" and first["cached"] is False, (
+                f"Step 19 failed: first search shape {first['provider']}/{first['cached']}"
+            )
+            assert first["total"] >= 1, "Step 19 failed: React query returned nothing"
+
+            # Normalized-identical (query, location) → cache HIT, zero HTTP.
+            second = asyncio.run(run_sandhaan_search(
+                SandhaanSearchRequest(query="  react  ", location="bengaluru")
+            ))
+            assert seam.call_count == 1 and second["cached"] is True, (
+                "Step 19 failed: normalized cache miss / cached flag"
+            )
+            assert second["provider"] == "jooble", "Step 19 failed: cached provider flag"
+
+            # Skill pills + 80%+ toggle + salary/experience/date/work-mode
+            # filters + sort — ALL read from the cached batch, zero HTTP.
+            toggled = asyncio.run(run_sandhaan_search(SandhaanSearchRequest(
+                query="React", location="Bengaluru",
+                activeSkills=["React", "TypeScript", "REST API"],
+                minMatchScore=80, salaryMinLpa=5, datePostedDays=30,
+                sortBy="salary_high",
+            )))
+            assert seam.call_count == 1 and toggled["cached"] is True, (
+                "Step 19 failed: filter/pill toggles triggered a Jooble call"
+            )
+            assert toggled["total"] >= 1 and toggled["jobs"][0]["matchScore"] == 100, (
+                f"Step 19 failed: cached re-score {toggled['jobs'][:1]}"
+            )
+
+            # A DIFFERENT location is a different cache key → fresh fetch.
+            other = asyncio.run(run_sandhaan_search(
+                SandhaanSearchRequest(query="React", location="Pune")
+            ))
+            assert seam.call_count == 2 and other["cached"] is False, (
+                "Step 19 failed: location split cache"
+            )
+
+            # Expired entry → refetch on the ORIGINAL key (lazy, on-demand).
+            key = _search_cache_key("React", "Bengaluru")
+            sandhaan_engine.job_search_cache[key]["expiresAt"] = (
+                datetime.now(timezone.utc) - timedelta(seconds=1)
+            )
+            expired = asyncio.run(run_sandhaan_search(
+                SandhaanSearchRequest(query="React", location="Bengaluru")
+            ))
+            assert seam.call_count == 3 and expired["cached"] is False, (
+                "Step 19 failed: expired entry not refetched"
+            )
+
+        # --- 5. Graceful degradation: Jooble failure -> Adzuna -> seeds -------
+        clear_job_search_cache()
+        with patch.object(sandhaan_engine, "_jooble_search",
+                          new=AsyncMock(return_value=None)):
+            jobs, provider = asyncio.run(sandhaan_engine.fetch_job_listings(
+                what="react", where="Bengaluru"
+            ))
+            assert provider == "seeded_fallback" and jobs, (
+                "Step 19 failed: Jooble failure did not degrade to seeds"
+            )
+            degraded = asyncio.run(run_sandhaan_search(
+                SandhaanSearchRequest(query="React", location="Bengaluru")
+            ))
+            assert degraded["provider"] == "seeded_fallback", (
+                "Step 19 failed: pipeline did not surface the fallback provider"
+            )
+        # The response model round-trips the new applyUrl + cached fields.
+        model = SandhaanSearchResponse(**first)
+        assert model.cached is False and model.provider == "jooble", (
+            "Step 19 failed: SandhaanSearchResponse cached/provider"
+        )
+        assert model.jobs[0].applyUrl == "https://example.jobs/acme-react", (
+            "Step 19 failed: SandhaanJobCard.applyUrl passthrough"
+        )
+
+    clear_job_search_cache()
+    print("TTL: default 1800 · clamp 900/3600 · malformed fallback OK | cache key normalization OK")
+    print("Jooble: LPA/₹ salary · type · applyUrl(jobUrl/link) · remote/senior inference OK")
+    print("Lazy cache: 1 fetch → normalized-hit + pill/filter/sort toggles served free (call_count frozen) | "
+          "location split · expiry refetch | Jooble failure → seeds | applyUrl+cached model round-trip OK")
+
+
+test_step19_sandhaan_jooble_lazy_cache()

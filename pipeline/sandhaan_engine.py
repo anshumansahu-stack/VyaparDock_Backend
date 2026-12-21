@@ -667,6 +667,7 @@ def _normalize_adzuna_job(raw: Dict[str, Any]) -> Dict[str, Any]:
         "description": str(raw.get("description") or "").strip(),
         "postedDaysAgo": days_ago,
         "postedAt": str(raw.get("created") or raw.get("created_iso") or ""),
+        "applyUrl": str(raw.get("redirectUrl") or "").strip(),
         "source": "adzuna",
     }
 
@@ -709,17 +710,247 @@ async def _adzuna_search_page(
     return [_normalize_adzuna_job(item) for item in results if isinstance(item, dict)]
 
 
+# ---------------------------------------------------------------------------
+# Jooble connector (Phase 3B) — PRIMARY live provider
+# ---------------------------------------------------------------------------
+# ``POST https://jooble.org/api/{JOOBLE_API_KEY}`` with a JSON body
+# ({"keywords", "location", "resultsPerPage", "page"}). Jooble's free tier
+# allows ~100 requests/day, so the engine NEVER polls or pre-warms: the
+# module-level ``job_search_cache`` (below) is an ON-DEMAND LAZY TTL cache
+# keyed by normalized (query, location); a Jooble HTTP call fires ONLY on
+# cache miss or once ``expiresAt`` (``SANDHAAN_CACHE_TTL_SECONDS``, default
+# 1800s, clamped 900-3600s) has passed. Every skill-pill toggle, 80%+ match
+# toggle, salary/experience/date/work-mode filter and sort option is applied
+# IN-MEMORY against the cached batch — zero extra upstream calls.
+
+JOOBLE_API_URL = "https://jooble.org/api/{api_key}"
+JOOBLE_RESULTS_PER_PAGE = 20
+JOOBLE_TIMEOUT_SECONDS = 8.0
+
+
+def jooble_api_key() -> str:
+    """Return the configured ``JOOBLE_API_KEY`` ('' when unconfigured)."""
+    return (os.getenv("JOOBLE_API_KEY") or "").strip()
+
+
+def jooble_configured() -> bool:
+    """True when the Jooble key is present."""
+    return bool(jooble_api_key())
+
+
+def _jooble_salary_fields(salary: Any) -> Tuple[float, float, str]:
+    """Best-effort INR annual -> LPA parsing for Jooble's free-text salary.
+
+    Returns ``(min_lpa, max_lpa, display)``. Only two+ numeric tokens whose
+    first is >= 50,000 are treated as annual currency ("₹5,00,000 -
+    ₹8,00,000", "500000 - 800000 per year"); anything else keeps the raw
+    string as the display and 0.0 LPA bounds (the salary filter then simply
+    never prunes the listing — zero fabrication).
+    """
+    raw = str(salary or "").strip()
+    numbers = [float(token.replace(",", "")) for token in re.findall(r"\d[\d,]*", raw)]
+    if len(numbers) >= 2 and numbers[0] >= 50000:
+        low = round(numbers[0] / 100000.0, 1)
+        high = round(numbers[1] / 100000.0, 1)
+        return low, high, f"₹{low:g}L - ₹{high:g}L"
+    return 0.0, 0.0, raw[:120]
+
+
+def _normalize_jooble_job(raw: Dict[str, Any], index: int) -> Dict[str, Any]:
+    """Map ONE Jooble result onto the normalized Sandhaan job-card shape.
+
+    Jooble exposes no posting age or work-mode flag, so ``postedDaysAgo``
+    stays 0 and the work mode is inferred from an explicit "remote" mention
+    (title/location); the experience level is inferred ONLY from unambiguous
+    title tokens ("intern"/"fresher" -> entry, seniority words -> senior).
+    """
+    title = str(raw.get("title") or "").strip()
+    location = str(raw.get("location") or "").strip()
+    description = str(raw.get("snippet") or raw.get("description") or "").strip()
+    salary_min, salary_max, salary_display = _jooble_salary_fields(raw.get("salary"))
+    job_type_raw = str(raw.get("type") or "").strip().lower()
+    if "intern" in job_type_raw:
+        job_type = "Internship"
+    elif "contract" in job_type_raw or "temporary" in job_type_raw:
+        job_type = "Contract"
+    elif "part" in job_type_raw:
+        job_type = "Part-time"
+    else:
+        job_type = "Full-time"
+    work_mode = "Remote" if "remote" in f"{title} {location}".lower() else "On-site"
+    title_lower = title.lower()
+    if "intern" in title_lower or "fresher" in title_lower:
+        experience = "entry"
+    elif any(word in title_lower for word in (
+        "senior", "sr.", "lead", "principal", "staff", "architect", "director", "head",
+    )):
+        experience = "senior"
+    elif any(word in title_lower for word in ("junior", "jr.", "associate")):
+        experience = "entry"
+    else:
+        experience = ""
+    return {
+        "id": f"jooble-{index + 1:03d}",
+        "title": title,
+        "company": str(raw.get("company") or "").strip(),
+        "location": location,
+        "workMode": work_mode,
+        "jobType": job_type,
+        "experienceLevel": experience,
+        "salaryMinLpa": salary_min,
+        "salaryMaxLpa": salary_max,
+        "salaryDisplay": salary_display,
+        "description": description,
+        "postedDaysAgo": 0,
+        "postedAt": "",
+        "applyUrl": str(raw.get("jobUrl") or raw.get("link") or "").strip(),
+        "source": "jooble",
+    }
+
+
+async def _jooble_search(
+    api_key: str, keywords: str, location: str, page: int = 1
+) -> Optional[List[Dict[str, Any]]]:
+    """Fetch ONE Jooble page — ``None`` on ANY failure (single network seam).
+
+    The Step-19 tests patch this seam instead of the network. Returns the
+    RAW ``jobs`` list (un-normalized) or None for a missing key / network
+    error / non-200 / rate limit / unparseable body.
+    """
+    if _httpx is None or not api_key:
+        return None
+    url = JOOBLE_API_URL.format(api_key=api_key)
+    payload = {
+        "keywords": keywords,
+        "location": location,
+        "resultsPerPage": JOOBLE_RESULTS_PER_PAGE,
+        "page": max(1, int(page or 1)),
+    }
+    try:
+        async with _httpx.AsyncClient(timeout=JOOBLE_TIMEOUT_SECONDS) as client:
+            response = await client.post(url, json=payload)
+            if response.status_code != 200:
+                return None
+            data = response.json()
+    except Exception:
+        return None
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        return None
+    return [item for item in jobs if isinstance(item, dict)]
+
+
+async def _fetch_jooble_batch(
+    keywords: str, location: str, page: int = 1
+) -> Optional[List[Dict[str, Any]]]:
+    """Normalized Jooble batch for (keywords, location) — None on failure."""
+    api_key = jooble_api_key()
+    if not api_key:
+        return None
+    raw_jobs = await _jooble_search(api_key, keywords, location, page)
+    if raw_jobs is None:
+        return None
+    return [_normalize_jooble_job(item, index) for index, item in enumerate(raw_jobs)]
+
+
+# ---------------------------------------------------------------------------
+# On-demand LAZY TTL cache (Phase 3B) — the ONLY fetch path of the pipeline
+# ---------------------------------------------------------------------------
+# ``job_search_cache`` maps the normalized (query, location) key to
+# ``{ jobs, provider, fetchedAt, expiresAt }``. There is NO background cron,
+# warm-up or polling: ``_get_job_batch`` fetches from the provider chain ONLY
+# on a cache miss or once ``expiresAt`` (SANDHAAN_CACHE_TTL_SECONDS, default
+# 1800s, clamped to 900-3600s by ``sandhaan_cache_ttl_seconds``) has passed.
+# Skill-pill toggles, the 80%+ match toggle, salary/experience/date/work-mode
+# filters, sorting and pagination all run downstream IN-MEMORY against the
+# cached batch — they can never trigger a new Jooble HTTP call.
+SANDHAAN_CACHE_TTL_DEFAULT = 1800
+SANDHAAN_CACHE_TTL_MIN = 900
+SANDHAAN_CACHE_TTL_MAX = 3600
+
+job_search_cache: Dict[str, Dict[str, Any]] = {}
+
+
+def sandhaan_cache_ttl_seconds() -> int:
+    """Read ``SANDHAAN_CACHE_TTL_SECONDS`` at CALL TIME, clamped to 900-3600.
+
+    Unset / malformed values fall back to the 1800s (30 min) default; the
+    clamp keeps every deployment inside Jooble's daily request budget.
+    """
+    raw = (os.getenv("SANDHAAN_CACHE_TTL_SECONDS") or "").strip()
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return SANDHAAN_CACHE_TTL_DEFAULT
+    return max(SANDHAAN_CACHE_TTL_MIN, min(value, SANDHAAN_CACHE_TTL_MAX))
+
+
+def _search_cache_key(query: Any, location: Any) -> str:
+    """Normalized (query, location) cache key — case/whitespace-insensitive."""
+
+    def norm(value: Any) -> str:
+        return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+    return f"{norm(query)}|{norm(location)}"
+
+
+def clear_job_search_cache() -> None:
+    """Drop every cached batch (test seam / manual invalidation)."""
+    job_search_cache.clear()
+
+
+async def _get_job_batch(query: Any, location: Any) -> Tuple[List[Dict[str, Any]], str, bool]:
+    """Lazy-TTL cache over the provider batch — returns ``(jobs, provider, cached)``.
+
+    A provider HTTP call (Jooble → Adzuna) fires ONLY on cache miss or once
+    the entry's ``expiresAt`` has passed. The cached batch is returned as a
+    shallow copy so callers can never mutate the cache entry.
+    """
+    key = _search_cache_key(query, location)
+    now = datetime.now(timezone.utc)
+    entry = job_search_cache.get(key)
+    if isinstance(entry, dict) and now < entry.get("expiresAt", now):
+        return (
+            list(entry.get("jobs") or []),
+            str(entry.get("provider") or "seeded_fallback"),
+            True,
+        )
+    jobs, provider = await fetch_job_listings(
+        what=str(query or "").strip(),
+        where=str(location or "").strip(),
+        page=1,
+    )
+    job_search_cache[key] = {
+        "jobs": jobs,
+        "provider": provider,
+        "fetchedAt": now,
+        "expiresAt": now + timedelta(seconds=sandhaan_cache_ttl_seconds()),
+    }
+    return jobs, provider, False
+
+
 async def fetch_job_listings(
     what: str = "", what_or: str = "", where: str = "",
     salary_min: Optional[int] = None, max_days_old: Optional[int] = None,
     full_time: bool = False, permanent: bool = False, page: int = 1,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Provider abstraction: live Adzuna when configured, seeded fallback always.
+    """RAW provider seam (UNCACHED): Jooble → Adzuna → seeded fallback.
 
-    Returns ``(jobs, provider)`` where provider is ``"adzuna"`` or
-    ``"seeded_fallback"``. Any missing key, network error, non-200, rate
-    limit or unparseable body degrades SEAMLESSLY to the seeded dataset.
+    Returns ``(jobs, provider)`` where provider is ``"jooble"``, ``"adzuna"``
+    or ``"seeded_fallback"``. Any missing key, network error, non-200, rate
+    limit or unparseable body degrades SEAMLESSLY to the next provider and
+    ultimately the seeded dataset. The search pipeline never calls this
+    directly — it goes through the lazy-TTL ``_get_job_batch`` cache.
     """
+    keywords = str(what or "").strip() or (
+        str(what_or or "").strip().split(" ")[0] if str(what_or or "").strip() else ""
+    )
+    if keywords or str(where or "").strip():
+        jooble_jobs = await _fetch_jooble_batch(
+            keywords, str(where or "").strip(), page
+        )
+        if jooble_jobs:
+            return jooble_jobs, "jooble"
     app_id, app_key, country = adzuna_credentials()
     if app_id and app_key:
         params = {
@@ -980,22 +1211,19 @@ async def run_sandhaan_search(request: Any, vault: Optional[Dict[str, Any]] = No
 
     ``request`` is a ``SandhaanSearchRequest``; ``vault`` is the resolved
     Master Vault document (or None for guests). Returns the plain-dict
-    ``{ jobs, total, page, pageSize, provider }`` payload.
+    ``{ jobs, total, page, pageSize, provider, cached }`` payload —
+    ``cached`` is True when the job batch was served from the lazy-TTL
+    ``job_search_cache`` instead of hitting Jooble/Adzuna.
     """
     tokens = expand_search_query(getattr(request, "query", ""), getattr(request, "activeSkills", []))
     location = str(getattr(request, "location", "") or "").strip()
-    salary_min_lpa = getattr(request, "salaryMinLpa", None)
-    date_posted = getattr(request, "datePostedDays", None)
-    job_type = str(getattr(request, "jobType", None) or "").strip()
-    raw_jobs, provider = await fetch_job_listings(
-        what=str(getattr(request, "query", "") or "").strip(),
-        what_or=" ".join(tokens[1:]) if len(tokens) > 1 else "",
-        where=location,
-        salary_min=int(salary_min_lpa * 100000) if salary_min_lpa is not None else None,
-        max_days_old=int(date_posted) if date_posted is not None else None,
-        full_time=job_type.lower() == "full-time",
-        permanent=job_type.lower() == "full-time",
-        page=int(getattr(request, "page", 1) or 1),
+    # Phase 3B — the ONLY provider path: the on-demand lazy TTL cache keyed by
+    # normalized (query, location). A Jooble/Adzuna HTTP call fires ONLY on
+    # cache miss or expiry; every skill-pill toggle, 80%+ match toggle,
+    # salary/experience/date/work-mode filter, sort and page below is applied
+    # IN-MEMORY against the cached batch — zero extra upstream calls.
+    raw_jobs, provider, cached = await _get_job_batch(
+        str(getattr(request, "query", "") or ""), location
     )
     jobs = prune_job_listings(raw_jobs)
 
@@ -1029,4 +1257,5 @@ async def run_sandhaan_search(request: Any, vault: Optional[Dict[str, Any]] = No
         "page": page,
         "pageSize": page_size,
         "provider": provider,
+        "cached": cached,
     }

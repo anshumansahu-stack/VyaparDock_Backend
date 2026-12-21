@@ -66,6 +66,10 @@ class SandhaanJobCard(BaseModel):
     salaryMaxLpa: float = Field(default=0.0)
     salaryDisplay: str = Field(default="", description="e.g. '₹6L - ₹12L'.")
     description: str = Field(default="")
+    applyUrl: str = Field(
+        default="",
+        description="External application link (Jooble jobUrl / Adzuna redirectUrl; '' when the provider exposes none — the frontend hides Apply Now).",
+    )
     postedDaysAgo: int = Field(default=0)
     postedAt: str = Field(default="", description="ISO-8601 posting timestamp.")
     source: str = Field(default="seeded_fallback", description="'adzuna' | 'seeded_fallback'.")
@@ -87,7 +91,14 @@ class SandhaanSearchResponse(BaseModel):
     total: int = Field(default=0, description="Total matching listings before pagination.")
     page: int = Field(default=1)
     pageSize: int = Field(default=15)
-    provider: str = Field(default="seeded_fallback", description="'adzuna' | 'seeded_fallback'.")
+    provider: str = Field(
+        default="seeded_fallback",
+        description="'jooble' | 'adzuna' | 'seeded_fallback'.",
+    )
+    cached: bool = Field(
+        default=False,
+        description="True when the job batch was served from the on-demand lazy TTL cache (no upstream HTTP call on this request).",
+    )
 
 
 class ProfileSkillsResponse(BaseModel):

@@ -52,11 +52,13 @@ VyaparDock_Backend/
     ├── step7_projectIngest.py  # Garud README/proof project ingestion
     ├── step8_quickcraftAutoSelect.py  # Garud JD auto-select for QuickCraft
     ├── step9_entryRefiner.py   # Per-entry granular refinement
-    ├── sandhaan_engine.py      # Phase 3A engine: skillBags extractor, master skill
-    │                           #   library, role-alias query expansion, 31 seeded
-    │                           #   Indian jobs, Adzuna connector (graceful fallback),
+    ├── sandhaan_engine.py      # Phase 3A/3B engine: skillBags extractor, master skill
+    │                           #   library, role-alias query expansion, Jooble connector
+    │                           #   (primary live provider), Adzuna fallback, 31 seeded
+    │                           #   Indian jobs, on-demand lazy TTL job_search_cache
+    │                           #   (SANDHAAN_CACHE_TTL_SECONDS, 900–3600s clamp),
     │                           #   spam/dedupe pruner, Karman job scorer, search pipeline
-    ├── test.py                 # Sequential Steps 1–18 test suite (run in vyapardock_env)
+    ├── test.py                 # Sequential Steps 1–19 test suite (run in vyapardock_env)
     ├── skillWords/
     │   ├── canonicalTags.json  # Canonical lowercase-key → industry-casing dictionary
     │   ├── taxonomy.json       # Skill taxonomy
@@ -85,7 +87,9 @@ uvicorn main:app --reload                # http://localhost:8000/docs
 | `NVIDIA_API_KEY` (+`NVIDIA_BASE_URL`/`NVIDIA_RESUME_MODEL`/`NVIDIA_FALLBACK_MODEL`) | Garud AI draft / ingest / auto-select / refine |
 | `MONGODB_URI` / `MONGODB_DB_NAME` | Master Profile Vault + auth (rest of the API runs without it) |
 | `GOOGLE_CLIENT_ID` / `JWT_SECRET_KEY` (+cookie tuning) | Google OAuth + session cookie |
-| `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` / `ADZUNA_COUNTRY` | Optional live job search — missing keys fall back seamlessly to the seeded Indian dataset |
+| `JOOBLE_API_KEY` | Phase 3B primary live job provider (`POST https://jooble.org/api/{key}`) — wrapped in the lazy cache so filter/pill toggles never burn quota |
+| `SANDHAAN_CACHE_TTL_SECONDS` | On-demand lazy cache TTL (default 1800 = 30 min, clamped 900–3600); a Jooble call fires only on cache miss/expiry — zero background cron |
+| `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` / `ADZUNA_COUNTRY` | Optional secondary job provider — missing keys (or any provider failure) fall back seamlessly to the seeded Indian dataset |
 | `ALLOWED_ORIGINS` / `FRONTEND_ORIGIN` | Extra CORS origins |
 
 ## Key API surface
