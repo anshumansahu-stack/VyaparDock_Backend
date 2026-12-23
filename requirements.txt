@@ -12,6 +12,10 @@ scipy>=1.14.0
 nltk>=3.9.0
 wordninja>=2.0.0
 motor>=3.7.1
+# Purification — explicit CA bundle for the Atlas TLS handshake (database.py
+# passes certifi.where() as tlsCAFile; also a transitive pymongo dep, pinned
+# here so the tlsCAFile path can never silently degrade).
+certifi>=2024.2.2
 google-auth>=2.63.7
 PyJWT>=2.15.1
 requests>=2.34.2

@@ -78,10 +78,11 @@ from pipeline.step6_resumeGenerator import (
 from pipeline.step3_scorer import APPROVED_SKILLS, compute_score, scale_score
 from pipeline.step2_textCleaner import clean_text
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from auth_routes import router as auth_router
-from database import close_database, ensure_indexes
+from database import close_database, ensure_indexes, retry_index_bootstrap
 from resume_routes import router as resume_router
 from sandhaan_routes import router as sandhaan_router
 from vault_routes import router as vault_router
@@ -123,7 +124,15 @@ async def lifespan(app: FastAPI):
     """Subphase 2B — boot the MongoDB index bootstrap (a no-op without
     MONGODB_URI) and close the motor client on shutdown. A misconfigured or
     unreachable Mongo logs a warning and boots anyway: every non-auth
-    endpoint keeps working and the auth/vault routes answer 503."""
+    endpoint keeps working and the auth/vault routes answer 503.
+
+    Purification fix — a FAILED startup bootstrap is no longer skipped for
+    the process lifetime: the retrying ``database.retry_index_bootstrap``
+    runs as a background task (3 attempts, 10s apart, each with the full
+    20s server-selection window) so a Render cold start against a waking /
+    electing Atlas replica set still lands its unique indexes once a primary
+    exists. The task is cancelled cleanly on shutdown."""
+    retry_task = None
     try:
         indexes_ready = await ensure_indexes()
         if indexes_ready:
@@ -131,8 +140,17 @@ async def lifespan(app: FastAPI):
         else:
             print("[database] MONGODB_URI not set — auth/vault endpoints will answer 503.")
     except Exception as exc:
-        print(f"[database] MongoDB index bootstrap skipped: {exc}")
+        print(f"[database] MongoDB index bootstrap failed on startup: {exc}")
+        print(
+            "[database] Scheduling background index-bootstrap retry "
+            "(Atlas cold start / replica-set election in progress)."
+        )
+        retry_task = asyncio.create_task(retry_index_bootstrap())
     yield
+    if retry_task is not None:
+        retry_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await retry_task
     await close_database()
 
 

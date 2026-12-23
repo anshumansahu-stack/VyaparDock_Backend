@@ -3232,3 +3232,575 @@ def test_step19_sandhaan_jooble_lazy_cache():
 
 
 test_step19_sandhaan_jooble_lazy_cache()
+# ===========================================================================
+# Step 20 (Purification): MongoDB Atlas cold-start resilience (client timeout
+# + certifi tlsCAFile + retrying index bootstrap) AND the /vault save of
+# Anshuman's consolidated master profile — the exact payload the frontend
+# window.addAnshumanData() console helper PUTs to /api/vault
+# (VyaparDock/src/components/Vault/vaultAnshumanLoader.js). Fully offline:
+# the motor client, the index bootstrap and the Google verify seam are mocked
+# (Step 16/18 fake-motor patterns).
+# ===========================================================================
+def _anshuman_vault_payload():
+    """The canonical master_vault payload compiled from both uploaded CVs.
+
+    Mirrors vaultAnshumanLoader.js content-for-content: 13-key strict
+    personalDetails (roll no. preserved in the NITW education entry's
+    edudescription — the schema has no roll-number key), 3 education /
+    1 experience / 6 deduplicated projects / 5 technical-skill categories /
+    3 POR / 8 merged achievements. Every skill tag rides the canonical
+    pipeline (sanitizeSkillTagList on the frontend, _sanitize_skillstack /
+    _sanitize_technical_skills here) — zero skill hallucination.
+    """
+    import uuid
+
+    return {
+        "personalDetails": {
+            "firstname": "Anshuman",
+            "lastname": "Parida",
+            "currRole": "Bachelor of Technology in Chemical Engineering",
+            "currOrg": "National Institute of Technology, Warangal",
+            "phone": "+91-9078678052",
+            "altphone": "",
+            "email": "alfahunt61@gmail.com, ap23chb0b05@student.nitw.ac.in",
+            "github": "https://github.com/Anshuman1606",
+            "linkedin": "https://www.linkedin.com/in/anshuman-parida-184814275/",
+            "city": "",
+            "state": "",
+            "country": "",
+            "postalcode": "",
+        },
+        "education": [
+            {
+                "vault_id": str(uuid.uuid4()),
+                "organisation": "National Institute of Technology Warangal",
+                "degree": "B.Tech in Chemical Engineering",
+                "studyboard": "NITW",
+                "startDate": "2023",
+                "endDate": "Present",
+                "isCurrent": True,
+                "cgpa": "6.15",
+                "edudescription": "Roll No.: 23CHB0B05",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "organisation": "DAV Public School CDA Sector-6",
+                "degree": "Senior Secondary (Class XII)",
+                "studyboard": "CBSE, Odisha",
+                "startDate": "",
+                "endDate": "2022",
+                "isCurrent": False,
+                "cgpa": "10",
+                "edudescription": "",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "organisation": "DAV Public School CDA Sector-6",
+                "degree": "Secondary (Class X)",
+                "studyboard": "CBSE, Odisha",
+                "startDate": "",
+                "endDate": "2020",
+                "isCurrent": False,
+                "cgpa": "10",
+                "edudescription": "",
+            },
+        ],
+        "experiences": [
+            {
+                "vault_id": str(uuid.uuid4()),
+                "jobtitle": "Operations Intern",
+                "employer": "National Aluminium Company Limited (NALCO)",
+                "jobcity": "Damanjodi",
+                "jobstate": "Odisha",
+                "startDate": "2025-05",
+                "endDate": "2025-06",
+                "isCurrent": False,
+                "jobdescription": (
+                    "– Assisted in analysing operational data to identify trends and inefficiencies.\n"
+                    "– Supported data collection and validation to ensure accuracy in operational reporting.\n"
+                    "– Collaborated with the operations team to map and document processes and identify areas for automation and improvement."
+                ),
+            },
+        ],
+        "projects": [
+            {
+                "vault_id": str(uuid.uuid4()),
+                "projecttitle": "Briefly - GenAI Meeting and Video Assistant",
+                "startDate": "",
+                "endDate": "",
+                "isCurrent": False,
+                "projectdescription": (
+                    "– Built a GenAI meeting and video assistant with RAG Q&A backed by verified source citations.\n"
+                    "– Implemented schema checks, DB migrations and job retries with SQLAlchemy and Alembic.\n"
+                    "– Added RBAC, password hashing and 78 automated tests; deployed on Streamlit Cloud."
+                ),
+                "skillstack": ["Python", "PostgreSQL", "Streamlit", "SQLAlchemy", "Whisper", "Mistral API"],
+                "projectType": "technical",
+                "proofUrl": "",
+                "sourceNotes": "Live demo deployed on Streamlit Cloud.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "projecttitle": "Customer Shopping Behaviour Analysis",
+                "startDate": "",
+                "endDate": "",
+                "isCurrent": False,
+                "projectdescription": (
+                    "– Analyzed 3,900 customer transactions using Python, PostgreSQL and Power BI.\n"
+                    "– Designed SQL queries for customer segmentation, subscription trends, product performance, revenue distribution and discount effectiveness.\n"
+                    "– Visualized findings through an interactive Power BI dashboard with business recommendations."
+                ),
+                "skillstack": ["Python", "PostgreSQL", "Power BI"],
+                "projectType": "technical",
+                "proofUrl": "",
+                "sourceNotes": "GitHub repo business case study.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "projecttitle": "Spotify Listening Behavior Analysis",
+                "startDate": "",
+                "endDate": "",
+                "isCurrent": False,
+                "projectdescription": (
+                    "– Built a Power BI dashboard to analyze Spotify listening trends.\n"
+                    "– Created interactive dashboards using KPIs, heat maps and trend analysis to visualize album, artist and track performance."
+                ),
+                "skillstack": ["Power BI", "DAX", "Power Query", "Excel"],
+                "projectType": "technical",
+                "proofUrl": "",
+                "sourceNotes": "",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "projecttitle": "Netflix Content Analysis using Python (EDA)",
+                "startDate": "",
+                "endDate": "",
+                "isCurrent": False,
+                "projectdescription": (
+                    "– Performed EDA on the Netflix dataset using Python to uncover content trends and viewing insights.\n"
+                    "– Cleaned and analyzed the dataset to identify content distribution, release year trends, movie duration patterns, content ratings and top contributing countries through visualizations."
+                ),
+                "skillstack": ["Python", "Pandas", "NumPy", "Matplotlib", "Jupyter Notebook"],
+                "projectType": "technical",
+                "proofUrl": "",
+                "sourceNotes": "",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "projecttitle": "Movie Recommendation System",
+                "startDate": "",
+                "endDate": "",
+                "isCurrent": False,
+                "projectdescription": (
+                    "– Developed a movie recommendation model using text feature engineering and cosine similarity.\n"
+                    "– Engineered text features using CountVectorizer and built a content-based recommendation model for personalized movie suggestions.\n"
+                    "– Deployed as a live Streamlit demo."
+                ),
+                "skillstack": ["Python", "Pandas", "Scikit-learn", "NLP", "Streamlit"],
+                "projectType": "technical",
+                "proofUrl": "",
+                "sourceNotes": "Live demo.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "projecttitle": "Laptop Price Prediction",
+                "startDate": "",
+                "endDate": "",
+                "isCurrent": False,
+                "projectdescription": (
+                    "– Built a machine learning regression model to predict laptop prices from hardware specifications.\n"
+                    "– Engineered features such as PPI and storage configuration and trained a Random Forest Regressor.\n"
+                    "– Deployed the model with Streamlit."
+                ),
+                "skillstack": ["Python", "Pandas", "Scikit-learn", "Streamlit"],
+                "projectType": "technical",
+                "proofUrl": "",
+                "sourceNotes": "",
+            },
+        ],
+        "technicalSkills": [
+            {
+                "category": "Languages & Libraries",
+                "skillList": ["Python", "SQL", "R", "Pandas", "NumPy", "Scikit-Learn", "Matplotlib", "Seaborn"],
+            },
+            {
+                "category": "Data & Analytics",
+                "skillList": ["PostgreSQL", "MySQL", "Power BI", "MS Excel", "MS Word", "SQLAlchemy", "Alembic", "DAX", "Power Query"],
+            },
+            {
+                "category": "GenAI & ML",
+                # "RAG" is the canonical short form — the 25-char tag limit +
+                # charset regex cannot carry "Retrieval-Augmented Generation (RAG)".
+                "skillList": ["RAG", "NLP", "Whisper", "Mistral API", "Machine Learning", "Recommendation Systems"],
+            },
+            {
+                "category": "Development Tools",
+                "skillList": ["Streamlit", "Git", "GitHub", "GitHub Actions", "Streamlit Cloud", "Jupyter Notebook"],
+            },
+            {
+                "category": "Business / Foundational",
+                # "Data-Driven Decision Making" (27 chars) exceeds the 25-char
+                # tag cap, so the canonical pipeline compresses it on
+                # whitespace — asserted verbatim in section 3 below.
+                # ("Stakeholder Communication" is exactly 25 chars — kept.)
+                "skillList": ["Big Data", "Spark", "ETL", "Statistics", "Analytical Thinking",
+                              "Data-Driven Decision Making", "Stakeholder Communication"],
+            },
+        ],
+        "responsibilities": [
+            {
+                "vault_id": str(uuid.uuid4()),
+                "position": "Student Coordinator, NSS",
+                "organisation": "National Service Scheme (NSS), NIT Warangal",
+                "startDate": "2024-09",
+                "endDate": "2025-04",
+                "isCurrent": False,
+                "posdescription": "– Led a team of 50+ volunteers, coordinating events and stakeholder communication for the annual NSS drive.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "position": "Student Coordinator, Spring Spree",
+                "organisation": "Spring Spree (Cultural Fest), NIT Warangal",
+                "startDate": "2025-02",
+                "endDate": "2025-03",
+                "isCurrent": False,
+                "posdescription": "– Managed end-to-end event operations with the PR and Content teams at NIT Warangal.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "position": "Student Coordinator, Technozion",
+                "organisation": "Technozion (Technical Fest), NIT Warangal",
+                "startDate": "2024-11",
+                "endDate": "2024-12",
+                "isCurrent": False,
+                "posdescription": "– Managed technical event operations, hospitality and content support for keynote sessions.",
+            },
+        ],
+        "achievements": [
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "HackerRank SQL Gold Badge",
+                "achdesc": "Completed all 58 SQL challenges across Basic, Intermediate, and Advanced levels.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "CBSE Merit Certificate",
+                "achdesc": "Ranked in the top 0.1 percent nationwide in Physics and Chemistry.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "Director's Certificate of Appreciation",
+                "achdesc": "Recognized by the Director, NIT Warangal, for contributions to Spring Spree 2025 and Technozion 2024.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "Data Analysis and Visualization with Power BI",
+                "achdesc": "Certification from Microsoft, August 2025.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "Introduction to R Programming for Data Science",
+                "achdesc": "Certification from IBM, July 2025.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "SQL - A Practical Introduction for Querying Databases",
+                "achdesc": "Certification from IBM, July 2025.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "Google Data Analytics",
+                "achdesc": "Professional Certificate from Google, February 2025.",
+            },
+            {
+                "vault_id": str(uuid.uuid4()),
+                "achtitle": "Career Essentials in Data Analysis",
+                "achdesc": "Certification from Microsoft and LinkedIn, November 2024.",
+            },
+        ],
+    }
+
+
+def test_step20_mongo_cold_start_and_anshuman_vault():
+    import asyncio
+    import copy
+    import os
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import certifi
+    import database
+    from pymongo.errors import ServerSelectionTimeoutError
+
+    print("\n===== STEP 20: MONGODB COLD-START CONFIG + ANSHUMAN VAULT SAVE =====")
+
+    # --- 1. Client timeout / TLS-CA configuration -----------------------------
+    # The shipped defaults must leave room for Atlas DNS SRV discovery +
+    # replica-set elections on Render cold starts (the old 3s window aborted
+    # the bootstrap with ReplicaSetNoPrimary).
+    assert database.DEFAULT_SERVER_SELECTION_TIMEOUT_MS >= 15000, (
+        f"Step 20 failed: server-selection default "
+        f"{database.DEFAULT_SERVER_SELECTION_TIMEOUT_MS} < 15000ms"
+    )
+    assert database.DEFAULT_CONNECT_TIMEOUT_MS >= 15000, (
+        f"Step 20 failed: connect default {database.DEFAULT_CONNECT_TIMEOUT_MS} < 15000ms"
+    )
+
+    fake_client = MagicMock()
+    saved_client, saved_database = database._client, database._database
+    try:
+        database._client = None
+        database._database = None
+        srv_uri = "mongodb+srv://user:pass@cluster0.abc.mongodb.net"
+        with patch.dict(os.environ, {"MONGODB_URI": srv_uri, "MONGODB_DB_NAME": "vyapardock"},
+                        clear=False), \
+             patch("database.AsyncIOMotorClient", return_value=fake_client) as mock_ctor:
+            db = database.get_database()
+            assert db is not None, "Step 20 failed: get_database returned None with MONGODB_URI set"
+            kwargs = mock_ctor.call_args.kwargs
+            assert kwargs["serverSelectionTimeoutMS"] >= 15000, (
+                f"Step 20 failed: serverSelectionTimeoutMS {kwargs['serverSelectionTimeoutMS']}"
+            )
+            assert kwargs["connectTimeoutMS"] >= 15000, (
+                f"Step 20 failed: connectTimeoutMS {kwargs['connectTimeoutMS']}"
+            )
+            assert kwargs["uuidRepresentation"] == "standard", "Step 20 failed: uuidRepresentation"
+            assert kwargs["tlsCAFile"] == certifi.where(), (
+                "Step 20 failed: certifi.where() not passed as tlsCAFile for a TLS URI"
+            )
+
+        # Env overrides win; malformed / non-positive values fall back.
+        database._client = None
+        database._database = None
+        with patch.dict(os.environ, {
+            "MONGODB_URI": srv_uri,
+            "MONGODB_SERVER_SELECTION_TIMEOUT_MS": "15000",
+            "MONGODB_CONNECT_TIMEOUT_MS": "15000",
+        }, clear=False), patch("database.AsyncIOMotorClient", return_value=fake_client) as mock_ctor:
+            database.get_database()
+            kwargs = mock_ctor.call_args.kwargs
+            assert kwargs["serverSelectionTimeoutMS"] == 15000, "Step 20 failed: env override (server selection)"
+            assert kwargs["connectTimeoutMS"] == 15000, "Step 20 failed: env override (connect)"
+
+        database._client = None
+        database._database = None
+        with patch.dict(os.environ, {
+            "MONGODB_URI": srv_uri,
+            "MONGODB_SERVER_SELECTION_TIMEOUT_MS": "banana",
+            "MONGODB_CONNECT_TIMEOUT_MS": "-5",
+        }, clear=False), patch("database.AsyncIOMotorClient", return_value=fake_client) as mock_ctor:
+            database.get_database()
+            kwargs = mock_ctor.call_args.kwargs
+            assert kwargs["serverSelectionTimeoutMS"] == database.DEFAULT_SERVER_SELECTION_TIMEOUT_MS, (
+                "Step 20 failed: malformed timeout did not fall back to the default"
+            )
+            assert kwargs["connectTimeoutMS"] == database.DEFAULT_CONNECT_TIMEOUT_MS, (
+                "Step 20 failed: non-positive timeout did not fall back to the default"
+            )
+
+        # Plain (non-TLS) local URIs must NOT get a tlsCAFile.
+        database._client = None
+        database._database = None
+        with patch.dict(os.environ, {"MONGODB_URI": "mongodb://localhost:27017"}, clear=False), \
+             patch("database.AsyncIOMotorClient", return_value=fake_client) as mock_ctor:
+            database.get_database()
+            assert mock_ctor.call_args.kwargs["tlsCAFile"] is None, (
+                "Step 20 failed: tlsCAFile set for a plain local URI"
+            )
+    finally:
+        database._client, database._database = saved_client, saved_database
+
+    # --- 2. Retrying index bootstrap (ReplicaSetNoPrimary cold start) ---------
+    # First attempt raises (the exact production symptom), the retry succeeds —
+    # indexes are NEVER permanently skipped for the process lifetime.
+    with patch.object(database, "ensure_indexes",
+                      new=AsyncMock(side_effect=[
+                          ServerSelectionTimeoutError("No replica set members found yet, Timeout: 20.0s"),
+                          True,
+                      ])), \
+         patch.object(database.asyncio, "sleep", new=AsyncMock()):
+        ready = asyncio.run(database.retry_index_bootstrap(attempts=3, delay_s=0))
+        assert ready is True, "Step 20 failed: retry bootstrap did not recover"
+
+    # Exhausted retries -> False (no crash, clear log path) + delay between tries.
+    with patch.object(database, "ensure_indexes",
+                      new=AsyncMock(side_effect=ServerSelectionTimeoutError("still no primary"))), \
+         patch.object(database.asyncio, "sleep", new=AsyncMock()) as mock_sleep:
+        ready = asyncio.run(database.retry_index_bootstrap(attempts=2, delay_s=0))
+        assert ready is False, "Step 20 failed: exhausted retries did not return False"
+        assert mock_sleep.await_count == 1, "Step 20 failed: no delay between retry attempts"
+
+    # --- 3. PUT /api/vault with Anshuman's consolidated profile ---------------
+    # Fake motor DB + mocked Google verify (Step 16/18 pattern): the full
+    # addAnshumanData payload must round-trip through sanitize_vault_payload,
+    # auto-compute skillBags and keep the canonical 7-section contract.
+    import auth_routes
+    import auth_session
+    import vault_store
+    from auth_session import PERSONAL_DETAILS_KEYS
+
+    google_payload = {
+        "sub": "google-sub-anshuman-parida", "email": "alfahunt61@gmail.com",
+        "given_name": "Anshuman", "family_name": "Parida",
+        "name": "Anshuman Parida", "picture": "",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        fake_doc_store[uid] = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        return MagicMock(modified_count=1)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+
+    anshuman_payload = _anshuman_vault_payload()
+    anshuman_exp_id = anshuman_payload["experiences"][0]["vault_id"]
+    anshuman_briefly_id = anshuman_payload["projects"][0]["vault_id"]
+
+    client_anshuman = TestClient(app)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login_res = client_anshuman.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login_res.status_code == 200, f"Step 20 failed: login {login_res.status_code}"
+
+        put = client_anshuman.put("/api/vault", json=anshuman_payload)
+        assert put.status_code == 200, f"Step 20 failed: PUT vault {put.status_code}: {put.text}"
+        put_body = put.json()
+        stored = put_body["vault"]
+
+        # 3a. Strict 13-key personalDetails — Anshuman's values intact.
+        personal = stored["personalDetails"]
+        assert set(personal.keys()) == set(PERSONAL_DETAILS_KEYS), (
+            f"Step 20 failed: personalDetails keys {sorted(personal.keys())}"
+        )
+        assert personal["firstname"] == "Anshuman" and personal["lastname"] == "Parida", (
+            "Step 20 failed: personal name"
+        )
+        assert personal["phone"] == "+91-9078678052", "Step 20 failed: phone"
+        assert "alfahunt61@gmail.com" in personal["email"] and (
+            "ap23chb0b05@student.nitw.ac.in" in personal["email"]
+        ), "Step 20 failed: both emails preserved in the single email key"
+        assert personal["github"] == "https://github.com/Anshuman1606", "Step 20 failed: github"
+        assert personal["linkedin"] == (
+            "https://www.linkedin.com/in/anshuman-parida-184814275/"
+        ), "Step 20 failed: linkedin"
+
+        # 3b. Section counts — 3 / 1 / 6 / 5 / 3 / 8, every entry UUID-keyed.
+        assert len(stored["education"]) == 3, "Step 20 failed: education count"
+        assert len(stored["experiences"]) == 1, "Step 20 failed: experiences count"
+        assert len(stored["projects"]) == 6, "Step 20 failed: projects count"
+        assert len(stored["technicalSkills"]) == 5, "Step 20 failed: technicalSkills categories"
+        assert len(stored["responsibilities"]) == 3, "Step 20 failed: responsibilities count"
+        assert len(stored["achievements"]) == 8, "Step 20 failed: achievements count"
+        assert stored["education"][0]["edudescription"] == "Roll No.: 23CHB0B05", (
+            "Step 20 failed: roll no. lost"
+        )
+        for section in ("education", "experiences", "projects", "responsibilities", "achievements"):
+            for item in stored[section]:
+                uuid.UUID(item["vault_id"])  # raises on a malformed id
+        # 3c. Canonical skillstack rules — 5-tag cap + canonicalTags casing.
+        by_title = {p["projecttitle"]: p for p in stored["projects"]}
+        briefly = by_title["Briefly - GenAI Meeting and Video Assistant"]
+        assert briefly["skillstack"] == ["Python", "PostgreSQL", "Streamlit", "SQLAlchemy", "Whisper"], (
+            f"Step 20 failed: Briefly skillstack cap/casing: {briefly['skillstack']}"
+        )
+        netflix = by_title["Netflix Content Analysis using Python (EDA)"]
+        assert netflix["skillstack"] == ["Python", "Pandas", "NumPy", "Matplotlib", "Jupyter Notebook"], (
+            f"Step 20 failed: Netflix skillstack: {netflix['skillstack']}"
+        )
+        for project in stored["projects"]:
+            assert len(project["skillstack"]) <= 5, "Step 20 failed: skillstack over the 5-tag cap"
+
+        # 3d. technicalSkills — canonical casing + the 25-char compression.
+        groups = {group["category"]: group["skillList"] for group in stored["technicalSkills"]}
+        assert "Scikit-learn" in groups["Languages & Libraries"], (
+            f"Step 20 failed: 'Scikit-Learn' not canonicalized: {groups['Languages & Libraries']}"
+        )
+        assert {"PostgreSQL", "MySQL", "Power BI"} <= set(groups["Data & Analytics"]), (
+            f"Step 20 failed: Data & Analytics group: {groups['Data & Analytics']}"
+        )
+        assert "RAG" in groups["GenAI & ML"] and "Whisper" in groups["GenAI & ML"], (
+            f"Step 20 failed: GenAI & ML group: {groups['GenAI & ML']}"
+        )
+        assert "GitHub Actions" in groups["Development Tools"], (
+            f"Step 20 failed: Development Tools group: {groups['Development Tools']}"
+        )
+        # "Data-Driven Decision Making" (27 chars) exceeds the 25-char tag cap
+        # — the canonical pipeline compresses it on whitespace (never
+        # truncates); "Stakeholder Communication" is exactly 25 and survives.
+        business = groups["Business / Foundational"]
+        assert {"Big Data", "Spark", "ETL", "Statistics"} <= set(business), (
+            f"Step 20 failed: Business group: {business}"
+        )
+        assert {"Data-Driven", "Decision", "Making"} <= set(business), (
+            f"Step 20 failed: over-long soft-skill phrase not compressed: {business}"
+        )
+        assert "Stakeholder Communication" in business, (
+            f"Step 20 failed: 25-char tag wrongly split: {business}"
+        )
+        for skill_list in groups.values():
+            for tag in skill_list:
+                assert len(tag) <= 25, f"Step 20 failed: tag over 25 chars: {tag!r}"
+
+        # 3e. skillBags auto-extraction rides the PUT (server-computed).
+        bags = stored.get("skillBags") or {}
+        assert "Python" in bags.get(anshuman_briefly_id, []), (
+            f"Step 20 failed: Briefly skillBags: {bags.get(anshuman_briefly_id)}"
+        )
+
+        # 3f. GET /api/vault — aggregated profileSkills + completion band.
+        get_body = client_anshuman.get("/api/vault").json()
+        profile_skills = {s.lower() for s in get_body["vault"]["profileSkills"]}
+        assert {"python", "power bi", "sql", "postgresql"} <= profile_skills, (
+            f"Step 20 failed: profileSkills aggregation: {get_body['vault']['profileSkills']}"
+        )
+        completion = get_body["completion"]
+        assert isinstance(completion, (int, float)) and 85 <= completion <= 100, (
+            f"Step 20 failed: Anshuman completion {completion} outside the expected 85-100 band"
+        )
+
+    print(
+        "Motor client: 20s server-selection / 15s connect defaults + env overrides + "
+        "certifi tlsCAFile (TLS only) OK | retry_index_bootstrap: recover + exhaust OK | "
+        "Anshuman vault: 13-key personal + 3/1/6/5/3/8 sections + canonical skillBags OK"
+    )
+
+
+test_step20_mongo_cold_start_and_anshuman_vault()

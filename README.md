@@ -58,7 +58,7 @@ VyaparDock_Backend/
     │                           #   Indian jobs, on-demand lazy TTL job_search_cache
     │                           #   (SANDHAAN_CACHE_TTL_SECONDS, 900–3600s clamp),
     │                           #   spam/dedupe pruner, Karman job scorer, search pipeline
-    ├── test.py                 # Sequential Steps 1–19 test suite (run in vyapardock_env)
+    ├── test.py                 # Sequential Steps 1–20 test suite (run in vyapardock_env)
     ├── skillWords/
     │   ├── canonicalTags.json  # Canonical lowercase-key → industry-casing dictionary
     │   ├── taxonomy.json       # Skill taxonomy
@@ -75,7 +75,7 @@ VyaparDock_Backend/
 .\vyapardock_env\Scripts\Activate.ps1   # or activate however you prefer
 uvicorn main:app --reload                # http://localhost:8000/docs
 
-# tests (Steps 1–18, fully offline — fake motor DB + mocked NIM/Google seams)
+# tests (Steps 1–20, fully offline — fake motor DB + mocked NIM/Google seams)
 .\vyapardock_env\Scripts\python.exe pipeline\test.py
 .\vyapardock_env\Scripts\python.exe test_api.py
 ```
@@ -86,11 +86,31 @@ uvicorn main:app --reload                # http://localhost:8000/docs
 | --- | --- |
 | `NVIDIA_API_KEY` (+`NVIDIA_BASE_URL`/`NVIDIA_RESUME_MODEL`/`NVIDIA_FALLBACK_MODEL`) | Garud AI draft / ingest / auto-select / refine |
 | `MONGODB_URI` / `MONGODB_DB_NAME` | Master Profile Vault + auth (rest of the API runs without it) |
+| `MONGODB_SERVER_SELECTION_TIMEOUT_MS` / `MONGODB_CONNECT_TIMEOUT_MS` | Optional MongoDB timeout overrides (defaults 20000 / 15000 ms — sized for Atlas cold starts; malformed values fall back to the defaults) |
 | `GOOGLE_CLIENT_ID` / `JWT_SECRET_KEY` (+cookie tuning) | Google OAuth + session cookie |
 | `JOOBLE_API_KEY` | Phase 3B primary live job provider (`POST https://jooble.org/api/{key}`) — wrapped in the lazy cache so filter/pill toggles never burn quota |
 | `SANDHAAN_CACHE_TTL_SECONDS` | On-demand lazy cache TTL (default 1800 = 30 min, clamped 900–3600); a Jooble call fires only on cache miss/expiry — zero background cron |
 | `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` / `ADZUNA_COUNTRY` | Optional secondary job provider — missing keys (or any provider failure) fall back seamlessly to the seeded Indian dataset |
 | `ALLOWED_ORIGINS` / `FRONTEND_ORIGIN` | Extra CORS origins |
+
+## MongoDB Atlas operations notes (cold starts)
+
+- **IP allowlist:** set the Atlas **Network Access** allowlist to `0.0.0.0/0` —
+  Render free-tier outbound IPs are dynamic, so a narrower allowlist silently
+  drops the connection.
+- **Paused clusters:** free-tier (M0) clusters pause after 60 days of
+  inactivity; the first connection after a pause takes 30-60s to wake. The
+  backend tolerates this: the motor client uses a 20s server-selection / 15s
+  connect timeout (env-overridable via `MONGODB_SERVER_SELECTION_TIMEOUT_MS` /
+  `MONGODB_CONNECT_TIMEOUT_MS`), pins `certifi.where()` as the TLS CA bundle,
+  and `main.py` schedules a **background index-bootstrap retry** (3 attempts,
+  10s apart) when the startup attempt hits `ReplicaSetNoPrimary` — indexes are
+  never permanently skipped.
+- **Health check:** Render's `healthCheckPath: /health` (render.yaml) only
+  proves the API process is up; the `/health` payload reports API status +
+  taxonomy size, not Mongo connectivity. A 503 from `/api/auth/*` or
+  `/api/vault` while `/health` is `ok` means the database layer is still
+  waking/retrying — check the `[database]` startup logs.
 
 ## Key API surface
 
