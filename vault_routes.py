@@ -18,23 +18,29 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth_session import get_current_user, read_session_token
 from auth_vault_schemas import (
+    CreateResumeUnitRequest,
     DeleteArtifactResponse,
+    DeleteResumeUnitResponse,
     ProjectIngestRequest,
     ProjectIngestResponse,
     QuickCraftAutoSelectRequest,
     QuickCraftAutoSelectResponse,
+    RenameResumeUnitRequest,
+    ResumeUnitResponse,
     SaveCoverLetterRequest,
     SaveCoverLetterResponse,
     SaveJDRequest,
     SaveJDResponse,
     SaveResumeRequest,
     SaveResumeResponse,
+    UpdateResumeUnitRequest,
     VaultPayload,
     VaultResponse,
 )
 from database import get_database
 from pipeline.sandhaan_engine import aggregate_profile_skills, compute_skill_bags
 from pipeline.step6_resumeGenerator import (
+    GarudGatewayOverloadedError,
     ResumeGeneratorConfigError,
     ResumeGeneratorUpstreamError,
 )
@@ -46,13 +52,16 @@ from pipeline.step8_quickcraftAutoSelect import (
 from vault_store import (
     compute_completion,
     completion_band,
+    create_resume_unit,
     delete_artifact_item,
     derive_jd_title_company,
     fetch_vault_document,
     read_artifact_buckets,
+    rename_resume_unit,
     sanitize_artifact_buckets,
     sanitize_vault_payload,
     save_vault_document,
+    update_resume_unit,
     upsert_saved_cover_letter,
     upsert_saved_jd,
     upsert_saved_resume,
@@ -133,6 +142,10 @@ async def ingest_project(request: ProjectIngestRequest) -> ProjectIngestResponse
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ResumeGeneratorConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GarudGatewayOverloadedError as exc:
+        # Purification — clean 503 on total gateway exhaustion (README/bullet
+        # synthesis is generative — no local fallback exists for it).
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ResumeGeneratorUpstreamError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -194,6 +207,11 @@ async def quickcraft_auto_select(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ResumeGeneratorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GarudGatewayOverloadedError as exc:
+        # Purification — the generator itself degrades to the deterministic
+        # local matcher (200 + fallbackUsed) on gateway exhaustion; this
+        # handler is the safety net if that path ever re-raises.
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ResumeGeneratorUpstreamError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -327,4 +345,143 @@ async def delete_artifact(
         deletedId=item_id,
         deleted=True,
         **{bucket_key: updated[bucket_key]},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Purification — ATOMIC FILE-LIKE saved resume units (true local-file semantics)
+# ---------------------------------------------------------------------------
+# Every savedResumes item is ONE atomic "file" (stable resumeId + user-editable
+# title + createdAt/updatedAt + isolated canonical create_resume payload).
+# All four routes are surgical: they $set ONLY the savedResumes bucket (via
+# write_artifact_buckets) — the 7 Master Vault profile sections and every
+# other saved resume are NEVER touched. The legacy FINAL v2 artifact routes
+# (POST /api/vault/artifacts/resume, DELETE /api/vault/artifacts/resume/{id})
+# stay live and fully backward-compatible (label/id dedupe, FIFO cap).
+
+
+def _find_resume_unit(buckets: Dict[str, Any], resume_id: str) -> Dict[str, Any]:
+    """The stored unit matching ``resume_id`` ('' when none matched)."""
+    target = str(resume_id or "").strip()
+    for item in buckets.get("savedResumes") or []:
+        if isinstance(item, dict) and str(item.get("id")) == target:
+            return item
+    return {}
+
+
+@router.post("/api/vault/resumes", response_model=ResumeUnitResponse)
+async def create_resume_unit_route(
+    body: CreateResumeUnitRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> ResumeUnitResponse:
+    """Create ONE new atomic saved resume unit (fresh resumeId, 10-slot cap).
+
+    400 on an empty ``data`` payload; 409 when the bucket is already full
+    (clean rejection — never a silent FIFO eviction of an existing file).
+    """
+    if not body.data:
+        raise HTTPException(
+            status_code=400,
+            detail="data is required — send the canonical create_resume JSON payload.",
+        )
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    items = create_resume_unit(
+        buckets["savedResumes"],
+        title=body.title,
+        data=body.data,
+        template=body.template,
+        profileImage=body.profileImage,
+        sectionOrder=body.sectionOrder,
+    )
+    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    saved = updated["savedResumes"]
+    return ResumeUnitResponse(
+        resume=saved[0] if saved else {"id": "", "data": body.data},
+        savedResumes=saved,
+    )
+
+
+@router.put("/api/vault/resumes/{resume_id}", response_model=ResumeUnitResponse)
+async def update_resume_unit_route(
+    resume_id: str,
+    body: UpdateResumeUnitRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> ResumeUnitResponse:
+    """Atomically overwrite ONE saved resume unit IN PLACE (no duplicate clone).
+
+    Updates the payload (+ optional template/profileImage/sectionOrder
+    overrides) and ``updatedAt``; resumeId, title, createdAt and the bucket
+    position are preserved. 400 on empty ``data``; 404 on unknown resumeId.
+    """
+    if not body.data:
+        raise HTTPException(
+            status_code=400,
+            detail="data is required — send the canonical create_resume JSON payload.",
+        )
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    items, found = update_resume_unit(
+        buckets["savedResumes"],
+        resume_id,
+        data=body.data,
+        template=body.template,
+        profileImage=body.profileImage,
+        sectionOrder=body.sectionOrder,
+    )
+    if not found:
+        raise HTTPException(
+            status_code=404, detail=f"No saved resume with id '{resume_id}'."
+        )
+    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    return ResumeUnitResponse(
+        resume=_find_resume_unit(updated, resume_id),
+        savedResumes=updated["savedResumes"],
+    )
+
+
+@router.patch("/api/vault/resumes/{resume_id}", response_model=ResumeUnitResponse)
+async def rename_resume_unit_route(
+    resume_id: str,
+    body: RenameResumeUnitRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> ResumeUnitResponse:
+    """Rename ONE saved resume unit (title/filename) IN PLACE.
+
+    ``updatedAt`` stays untouched (a rename is not a content change).
+    400 on a blank title; 404 on unknown resumeId.
+    """
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    items, found = rename_resume_unit(buckets["savedResumes"], resume_id, body.title)
+    if not found:
+        raise HTTPException(
+            status_code=404, detail=f"No saved resume with id '{resume_id}'."
+        )
+    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    return ResumeUnitResponse(
+        resume=_find_resume_unit(updated, resume_id),
+        savedResumes=updated["savedResumes"],
+    )
+
+
+@router.delete("/api/vault/resumes/{resume_id}", response_model=DeleteResumeUnitResponse)
+async def delete_resume_unit_route(
+    resume_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> DeleteResumeUnitResponse:
+    """Delete ONLY the resumeId unit — profile sections and every other saved
+    resume are untouched. 404 when nothing matched."""
+    user_id = str(user["google_sub"])
+    buckets = await read_artifact_buckets(user_id)
+    items, deleted = delete_artifact_item(buckets["savedResumes"], resume_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404, detail=f"No saved resume with id '{resume_id}'."
+        )
+    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    return DeleteResumeUnitResponse(
+        deletedId=str(resume_id).strip(),
+        deleted=True,
+        savedResumes=updated["savedResumes"],
     )

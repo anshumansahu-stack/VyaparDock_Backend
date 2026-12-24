@@ -71,6 +71,7 @@ from pipeline.step5_schemas import (
     ScoringMethod,
 )
 from pipeline.step6_resumeGenerator import (
+    GarudGatewayOverloadedError,
     ResumeGeneratorConfigError,
     ResumeGeneratorUpstreamError,
     generate_resume_draft,
@@ -434,6 +435,12 @@ async def generate_resume_draft_endpoint(
     try:
         return generate_resume_draft(request)
     except ResumeGeneratorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GarudGatewayOverloadedError as exc:
+        # Purification — total gateway exhaustion (502/timeout/empty after the
+        # full provider cascade) is a CLEAN 503 with the student-safe message,
+        # never a raw 502/HTML traceback (draft synthesis is generative — no
+        # local fallback exists for it).
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ResumeGeneratorUpstreamError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

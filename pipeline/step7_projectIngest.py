@@ -39,10 +39,8 @@ if __package__:
         _CANONICAL_SKILL_TAGS,
         _capitalize_skill,
         _create_nim_client,
-        _extract_json_object,
-        _fallback_model_name,
-        _nim_create_kwargs,
-        _resume_model_name,
+        _garud_chain_for,
+        _garud_json_completion,
         _split_skill_fragments,
     )
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
@@ -53,10 +51,8 @@ else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
         _CANONICAL_SKILL_TAGS,
         _capitalize_skill,
         _create_nim_client,
-        _extract_json_object,
-        _fallback_model_name,
-        _nim_create_kwargs,
-        _resume_model_name,
+        _garud_chain_for,
+        _garud_json_completion,
         _split_skill_fragments,
     )
 
@@ -431,38 +427,19 @@ def generate_project_ingest(request: ProjectIngestRequest) -> ProjectIngestRespo
                 )
     source_text = "\n\n".join(context_parts)
 
-    # --- Garud generation (house NIM pattern: primary model → fallback retry) ---
+    # --- Garud generation (Purification — multi-provider cascade: primary ->
+    # NVIDIA fallback -> configured OpenRouter/Groq/Gemini, empty-response
+    # guard, jittered 0.8s/1.6s backoff, one-shot stricter-JSON reminder.
+    # Total gateway exhaustion raises GarudGatewayOverloadedError — the route
+    # maps it to a clean 503 "AI gateway temporarily overloaded on this
+    # network." (bullet synthesis is generative — no local fallback exists).) ---
     client = _create_nim_client()
-    model = _resume_model_name()
-    fallback_model = _fallback_model_name()
     messages = [
         {"role": "system", "content": INGEST_SYSTEM_PROMPT},
         {"role": "user", "content": _build_ingest_user_prompt(request, source_text)},
     ]
-    try:
-        completion = client.chat.completions.create(**_nim_create_kwargs(model, messages))
-    except Exception as exc:
-        # Upstream error on the primary model -> retry once on the fallback model.
-        if fallback_model and fallback_model != model:
-            try:
-                completion = client.chat.completions.create(
-                    **_nim_create_kwargs(fallback_model, messages)
-                )
-            except Exception as fallback_exc:
-                raise ResumeGeneratorUpstreamError(
-                    f"NVIDIA NIM request failed for model '{model}': {exc}. "
-                    f"Fallback model '{fallback_model}' also failed: {fallback_exc}"
-                ) from fallback_exc
-        else:
-            raise ResumeGeneratorUpstreamError(
-                f"NVIDIA NIM request failed for model '{model}': {exc}"
-            ) from exc
-
-    choices = getattr(completion, "choices", None) or []
-    content = ""
-    if choices:
-        content = getattr(getattr(choices[0], "message", None), "content", "") or ""
-    raw = _extract_json_object(content)
+    chain = _garud_chain_for(client)
+    raw = _garud_json_completion(client, messages, chain=chain)
 
     bullets = _clean_bullets(raw.get("bullets"), warnings)
     _verify_bullets_against_source(bullets, source_text, warnings)

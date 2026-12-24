@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException
 
 from auth_vault_schemas import EntryRefineRequest, EntryRefineResponse
 from pipeline.step6_resumeGenerator import (
+    GarudGatewayOverloadedError,
     ResumeGeneratorConfigError,
     ResumeGeneratorUpstreamError,
 )
@@ -44,6 +45,10 @@ async def refine_resume_entry(body: EntryRefineRequest) -> EntryRefineResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ResumeGeneratorConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GarudGatewayOverloadedError as exc:
+        # Purification — clean 503 on total gateway exhaustion (bullet
+        # rewriting is generative — no local fallback exists for it).
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ResumeGeneratorUpstreamError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

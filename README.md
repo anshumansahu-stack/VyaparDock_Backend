@@ -27,7 +27,8 @@ VyaparDock_Backend/
 │                               #   savedCoverLetters — max-10 FIFO, dedupe/bump)
 ├── vault_routes.py             # GET/PUT /api/vault (PUT auto-computes the hidden
 │                               #   per-entry skillBags), project ingest, quickcraft
-│                               #   auto-select, 4 artifact endpoints
+│                               #   auto-select, 4 artifact endpoints, ATOMIC
+│                               #   resume-unit CRUD (/api/vault/resumes)
 ├── resume_routes.py            # POST /api/resume/refine-entry (FINAL v2.1 matrix)
 ├── sandhaan_routes.py          # Phase 3A: GET /api/sandhaan/profile-skills,
 │                               #   GET /api/skills/library, POST /api/skills/normalize,
@@ -51,6 +52,8 @@ VyaparDock_Backend/
     │                           #   sanitizer family (canonicalTags.json casing)
     ├── step7_projectIngest.py  # Garud README/proof project ingestion
     ├── step8_quickcraftAutoSelect.py  # Garud JD auto-select for QuickCraft
+    ├── garud_local_fallback.py       # Deterministic local matcher — zero
+    │                                 #   dead-end fallback when every AI gateway fails
     ├── step9_entryRefiner.py   # Per-entry granular refinement
     ├── sandhaan_engine.py      # Phase 3A/3B engine: skillBags extractor, master skill
     │                           #   library, role-alias query expansion, Jooble connector
@@ -58,7 +61,7 @@ VyaparDock_Backend/
     │                           #   Indian jobs, on-demand lazy TTL job_search_cache
     │                           #   (SANDHAAN_CACHE_TTL_SECONDS, 900–3600s clamp),
     │                           #   spam/dedupe pruner, Karman job scorer, search pipeline
-    ├── test.py                 # Sequential Steps 1–20 test suite (run in vyapardock_env)
+    ├── test.py                 # Sequential Steps 1–23 test suite (run in vyapardock_env)
     ├── skillWords/
     │   ├── canonicalTags.json  # Canonical lowercase-key → industry-casing dictionary
     │   ├── taxonomy.json       # Skill taxonomy
@@ -75,7 +78,7 @@ VyaparDock_Backend/
 .\vyapardock_env\Scripts\Activate.ps1   # or activate however you prefer
 uvicorn main:app --reload                # http://localhost:8000/docs
 
-# tests (Steps 1–20, fully offline — fake motor DB + mocked NIM/Google seams)
+# tests (Steps 1–23, fully offline — fake motor DB + mocked NIM/Google seams)
 .\vyapardock_env\Scripts\python.exe pipeline\test.py
 .\vyapardock_env\Scripts\python.exe test_api.py
 ```
@@ -85,6 +88,7 @@ uvicorn main:app --reload                # http://localhost:8000/docs
 | Variable | Purpose |
 | --- | --- |
 | `NVIDIA_API_KEY` (+`NVIDIA_BASE_URL`/`NVIDIA_RESUME_MODEL`/`NVIDIA_FALLBACK_MODEL`) | Garud AI draft / ingest / auto-select / refine |
+| `OPENROUTER_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` (+`*_BASE_URL`/`*_MODEL` overrides) | Optional secondary AI providers — Garud cascades through every configured provider (OpenRouter → Groq → Gemini) on 502/503/504/429/timeouts/empty responses with jittered 0.8s/1.6s backoff; unconfigured = skipped |
 | `MONGODB_URI` / `MONGODB_DB_NAME` | Master Profile Vault + auth (rest of the API runs without it) |
 | `MONGODB_SERVER_SELECTION_TIMEOUT_MS` / `MONGODB_CONNECT_TIMEOUT_MS` | Optional MongoDB timeout overrides (defaults 20000 / 15000 ms — sized for Atlas cold starts; malformed values fall back to the defaults) |
 | `GOOGLE_CLIENT_ID` / `JWT_SECRET_KEY` (+cookie tuning) | Google OAuth + session cookie |
@@ -118,7 +122,8 @@ uvicorn main:app --reload                # http://localhost:8000/docs
 - `POST /generate-resume-draft` (+ `/api/` alias) — grounded AI resume draft/refinement
 - `POST /api/auth/google` · `GET /api/auth/me` · `POST /api/auth/logout`
 - `GET/PUT /api/vault` — Master Profile Vault (PUT auto-extracts hidden `skillBags`; GET adds the read-only `profileSkills`)
-- `POST /api/vault/projects/ingest` · `POST /api/vault/quickcraft/auto-select`
+- `POST /api/vault/resumes` · `PUT / PATCH / DELETE /api/vault/resumes/{resumeId}` — **atomic file-like saved resume units** (create a new `resumeId` unit with a clean 409 on the 10-slot cap / overwrite a unit IN PLACE / rename its title / delete exactly one unit — profile sections and sibling units untouched; `label`/`resumeData` legacy aliases preserved on reads; the legacy `artifacts/resume` endpoints stay live)
+- `POST /api/vault/projects/ingest` · `POST /api/vault/quickcraft/auto-select` — the auto-select answer is **200 OK + `fallbackUsed: true` + `fallbackReason`** (deterministic local matcher) when every AI gateway is exhausted, never a dead-end 502; generative endpoints (draft/ingest/refine) return a clean **503** "AI gateway temporarily overloaded on this network. Please retry in a few seconds." on total gateway exhaustion
 - `POST /api/vault/artifacts/jd|resume|cover-letter` · `DELETE /api/vault/artifacts/{bucket}/{id}`
 - `POST /api/resume/refine-entry`
 - **Phase 3A (Sandhaan):** `GET /api/sandhaan/profile-skills` · `GET /api/skills/library` · `POST /api/skills/normalize` · `POST /api/sandhaan/search` · `POST /api/sandhaan/save-jd`

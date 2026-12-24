@@ -176,17 +176,39 @@ class QuickCraftAutoSelectRequest(BaseModel):
 
 
 class QuickCraftAutoSelectResponse(BaseModel):
-    """``{ selectedIds, matchSummary, warnings }`` — deterministic-validated.
+    """``{ selectedIds, matchSummary, warnings, fallbackUsed, fallbackReason }``
+    — deterministic-validated.
 
     ``selectedIds`` maps sectionKey -> selected vault_ids (personalDetails
     first when available). Every id is guaranteed to exist in the user's
     Master Vault (or be the personalDetails sentinel); caps and 1-entry
     minimums are enforced server-side regardless of model output.
+
+    Purification — zero dead-end guarantee: when EVERY upstream AI gateway
+    fails (502/timeout/empty after the full provider cascade), the selection
+    is produced by the deterministic local matcher and the response is flagged
+    ``fallbackUsed: true`` + ``fallbackReason`` (200 OK — never a dead-end
+    502). The healthy AI path always answers ``fallbackUsed: false``.
     """
 
     selectedIds: Dict[str, List[str]] = Field(default_factory=dict)
     matchSummary: str = Field(default="", description="Garud's 1-2 sentence JD-fit summary.")
     warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")
+    fallbackUsed: bool = Field(
+        default=False,
+        description=(
+            "True when every upstream AI gateway failed and the deterministic "
+            "local matcher (canonicalTags + skillBags + token overlap) produced "
+            "this selection instead."
+        ),
+    )
+    fallbackReason: str = Field(
+        default="",
+        description=(
+            'Human-readable reason ("" unless fallbackUsed — e.g. "AI gateway '
+            'busy — used fast local matcher").'
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -295,18 +317,102 @@ class SavedJDItem(BaseModel):
 class SavedResumeItem(BaseModel):
     """One stored tailored create_resume JSON snapshot (savedResumes — newest first, max 10).
 
-    Re-saving the same ``label`` (or posting an explicit ``id``) refreshes the
+    Purification — ATOMIC FILE-LIKE resume units: every item now carries the
+    full unit contract (``id`` = the stable ``resumeId`` file identity, the
+    user-editable ``title`` filename, ``createdAt``/``updatedAt`` timestamps
+    and the ISOLATED payload ``data``/``template``/``profileImage``/
+    ``sectionOrder``) PLUS the legacy ``label``/``resumeData`` aliases
+    (mirrors of ``title``/``data``) so every pre-Purification consumer and
+    the FINAL v2 artifact endpoints keep working unchanged. Re-saving the
+    same ``label`` (or posting an explicit ``id``) still refreshes the
     snapshot in place instead of duplicating it.
     """
 
-    id: str = Field(..., description="Stable artifact UUID.")
-    label: str = Field(default="", description="Human label shown in Resume Storage.")
+    id: str = Field(..., description="Stable resumeId UUID — the atomic file identity.")
+    label: str = Field(default="", description="Legacy alias of `title` (Resume Storage label).")
+    title: str = Field(default="", description="User-editable filename (the unit title).")
     template: str = Field(default="classic", description="The saved template id (classic/modern/minimal).")
     resumeData: Dict[str, Any] = Field(
         default_factory=dict,
-        description="The tailored create_resume JSON snapshot (19-key draft, imageUrl included when present).",
+        description="Legacy alias of `data` — the tailored create_resume JSON snapshot.",
+    )
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The isolated canonical create_resume JSON payload (19-key draft, imageUrl included when present).",
+    )
+    createdAt: str = Field(default="", description="ISO-8601 UTC creation timestamp.")
+    profileImage: str = Field(default="", description="The saved header photo/logo data URL ('' when none).")
+    sectionOrder: List[str] = Field(
+        default_factory=list,
+        description="Ordered canonical create_resume section keys present in the payload.",
     )
     updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/update.")
+
+
+class CreateResumeUnitRequest(BaseModel):
+    """Body of ``POST /api/vault/resumes`` — create ONE new atomic resume unit.
+
+    A fresh ``resumeId`` is assigned server-side; the 10-slot cap is enforced
+    cleanly (HTTP 409 when full — never a silent FIFO eviction).
+    """
+
+    title: str = Field(
+        default="",
+        description="Filename — a deterministic minute-precision timestamp title is minted when omitted.",
+    )
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The canonical create_resume JSON payload (required — 400 when empty).",
+    )
+    template: str = Field(default="classic", description="The saved template id.")
+    profileImage: str = Field(default="", description="Header photo/logo data URL ('' when none).")
+    sectionOrder: List[str] = Field(
+        default_factory=list,
+        description="Ordered canonical create_resume section keys present in the payload.",
+    )
+
+
+class UpdateResumeUnitRequest(BaseModel):
+    """Body of ``PUT /api/vault/resumes/{resumeId}`` — overwrite the unit IN PLACE.
+
+    ``data`` is required (400 when empty); the payload + ``updatedAt`` are
+    replaced atomically WITHOUT duplicating the unit. ``template`` /
+    ``profileImage`` / ``sectionOrder`` are optional partial overrides
+    (omitted → the stored value is preserved). The title is NEVER touched by
+    PUT — renames ride PATCH.
+    """
+
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="The new canonical create_resume JSON payload (required — 400 when empty).",
+    )
+    template: Optional[str] = Field(default=None, description="Optional template override.")
+    profileImage: Optional[str] = Field(default=None, description="Optional profile-image override.")
+    sectionOrder: Optional[List[str]] = Field(default=None, description="Optional section-order override.")
+
+
+class RenameResumeUnitRequest(BaseModel):
+    """Body of ``PATCH /api/vault/resumes/{resumeId}`` — rename the unit IN PLACE."""
+
+    title: str = Field(
+        default="",
+        description="The new filename (required non-empty — 400 otherwise). `updatedAt` stays untouched (content unchanged).",
+    )
+
+
+class ResumeUnitResponse(BaseModel):
+    """``{ resume, savedResumes }`` — the affected unit + the updated bucket."""
+
+    resume: SavedResumeItem
+    savedResumes: List[SavedResumeItem] = Field(default_factory=list)
+
+
+class DeleteResumeUnitResponse(BaseModel):
+    """``DELETE /api/vault/resumes/{resumeId}`` result — ONLY that unit is removed."""
+
+    deletedId: str = Field(default="", description="The removed resumeId.")
+    deleted: bool = Field(default=False, description="True — a 404 fires when nothing matched.")
+    savedResumes: List[SavedResumeItem] = Field(default_factory=list)
 
 
 class SavedCoverLetterItem(BaseModel):

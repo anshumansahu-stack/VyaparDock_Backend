@@ -343,6 +343,11 @@ JD_TITLE_MAX_LEN = 200
 JD_COMPANY_MAX_LEN = 120
 RESUME_LABEL_MAX_LEN = 120
 ARTIFACT_TIMESTAMP_MAX_LEN = 40
+# Purification — the atomic resume unit's profileImage is a base64 data URL
+# (the header photo/logo), so it gets a generous clamp instead of the text
+# field sizes above.
+PROFILE_IMAGE_MAX_LEN = 1_500_000
+RESUME_SECTION_KEY_MAX_LEN = 40
 
 # Role/company separators scanned on a JD's first line (in order) when the
 # title/company are omitted — deterministic, never invents anything.
@@ -367,12 +372,75 @@ def _clean_artifact_id(value: Any) -> str:
     return str(uuid.uuid4())
 
 
-def sanitize_artifact_buckets(raw: Any) -> Dict[str, List[Dict[str, Any]]]:
+def _clean_section_order(value: Any) -> List[str]:
+    """Clamp + dedupe a sectionOrder list (canonical create_resume keys)."""
+    cleaned: List[str] = []
+    if isinstance(value, list):
+        for entry in value:
+            text = _clean_text(entry, RESUME_SECTION_KEY_MAX_LEN)
+            if text and text not in cleaned:
+                cleaned.append(text)
+    return cleaned
+
+
+def normalize_saved_resume_item(item: Any) -> Dict[str, Any]:
+    """Canonical STORAGE shape for one savedResumes atomic resume unit.
+
+    Purification — accepts BOTH stored shapes and returns the strict unit
+    contract ``{id, title, createdAt, updatedAt, data, template,
+    profileImage, sectionOrder}`` (no duplicated payload keys):
+      • unit item   → ``data`` is the payload, ``title`` the filename;
+      • legacy item → ``resumeData``/``label`` map onto ``data``/``title``
+        and ``createdAt`` falls back to ``updatedAt`` (legacy items carry no
+        creation timestamp).
+    ``profileImage`` falls back to the payload's root ``imageUrl`` when the
+    unit stored none, so every consumer sees the header image either way.
+    """
+    if not isinstance(item, dict):
+        item = {}
+    data = item.get("data")
+    if not isinstance(data, dict):
+        data = item.get("resumeData")
+        data = data if isinstance(data, dict) else {}
+    title = _clean_text(item.get("title") or item.get("label"), RESUME_LABEL_MAX_LEN)
+    created = _clean_text(item.get("createdAt"), ARTIFACT_TIMESTAMP_MAX_LEN)
+    updated = _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN) or created
+    if not created:
+        created = updated
+    profile_image = item.get("profileImage")
+    if not isinstance(profile_image, str):
+        profile_image = ""
+    if not profile_image:
+        root_image = data.get("imageUrl")
+        profile_image = root_image if isinstance(root_image, str) else ""
+    return {
+        "id": _clean_artifact_id(item.get("id")),
+        "title": title,
+        "createdAt": created,
+        "updatedAt": updated,
+        "data": data,
+        "template": _clean_text(item.get("template"), 40) or "classic",
+        "profileImage": _clean_text(profile_image, PROFILE_IMAGE_MAX_LEN),
+        "sectionOrder": _clean_section_order(item.get("sectionOrder")),
+    }
+
+
+def sanitize_artifact_buckets(
+    raw: Any, *, aliases: bool = True
+) -> Dict[str, List[Dict[str, Any]]]:
     """Normalize the three artifact buckets — deterministic [:10] FIFO cap.
 
     Every bucket is newest-first; non-dict items are dropped; ids are
-    validated/minted; text fields are clamped; ``resumeData`` must be a dict;
-    unknown keys inside items are dropped (strict shapes).
+    validated/minted; text fields are clamped; ``resumeData``/``data`` must
+    be dicts; unknown keys inside items are dropped (strict shapes).
+
+    Purification — ``savedResumes`` items normalize to the atomic resume-unit
+    contract. ``aliases=True`` (API reads — GET /api/vault, route handlers)
+    serves the unit + legacy ``label``/``resumeData`` mirrors; ``aliases=
+    False`` (STORAGE writes via ``write_artifact_buckets``) persists the
+    strict shape only — legacy items keep their legacy key set (so
+    ``upsert_saved_resume``'s label/id matching stays exact) and atomic
+    units keep the unit key set — no duplicated payload keys in the document.
     """
     if not isinstance(raw, dict):
         raw = {}
@@ -397,16 +465,23 @@ def sanitize_artifact_buckets(raw: Any) -> Dict[str, List[Dict[str, Any]]]:
 
     savedResumes: List[Dict[str, Any]] = []
     for item in bucket_items("savedResumes"):
-        resume_data = item.get("resumeData")
-        savedResumes.append(
-            {
-                "id": _clean_artifact_id(item.get("id")),
-                "label": _clean_text(item.get("label"), RESUME_LABEL_MAX_LEN),
-                "template": _clean_text(item.get("template"), 40) or "classic",
-                "resumeData": resume_data if isinstance(resume_data, dict) else {},
-                "updatedAt": _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
-            }
-        )
+        unit = normalize_saved_resume_item(item)
+        if aliases:
+            savedResumes.append({**unit, "label": unit["title"], "resumeData": unit["data"]})
+        elif isinstance(item, dict) and "resumeData" in item and "data" not in item:
+            # STORAGE shape — legacy items persist with their legacy key set
+            # (label-match dedupe in upsert_saved_resume stays exact).
+            savedResumes.append(
+                {
+                    "id": unit["id"],
+                    "label": unit["title"],
+                    "template": unit["template"],
+                    "resumeData": unit["data"],
+                    "updatedAt": unit["updatedAt"],
+                }
+            )
+        else:
+            savedResumes.append(unit)
 
     savedCoverLetters: List[Dict[str, Any]] = []
     for item in bucket_items("savedCoverLetters"):
@@ -629,6 +704,118 @@ def delete_artifact_item(existing: Any, item_id: Any) -> Tuple[List[Dict[str, An
     return items, False
 
 
+# ---------------------------------------------------------------------------
+# Purification — ATOMIC FILE-LIKE saved resume units
+# (POST/PUT/PATCH/DELETE /api/vault/resumes[/{resumeId}])
+# ---------------------------------------------------------------------------
+# Each savedResumes item is ONE atomic "file": a stable resumeId, a
+# user-editable title, creation/update timestamps and an ISOLATED canonical
+# create_resume payload. The helpers below mutate the bucket list PURELY —
+# the 7 User Info profile sections and every other saved resume are never
+# touched (the routes persist via the surgical write_artifact_buckets $set).
+
+
+def create_resume_unit(
+    existing: Any,
+    *,
+    title: Any,
+    data: Any,
+    template: Any = "classic",
+    profileImage: Any = "",
+    sectionOrder: Any = None,
+) -> List[Dict[str, Any]]:
+    """Create ONE new atomic resume unit at the FRONT of the bucket.
+
+    A fresh resumeId UUID is assigned; an omitted title falls back to the
+    deterministic minute-precision timestamp label (the legacy house rule).
+    The 10-slot cap is enforced CLEANLY — a full bucket raises HTTP 409 with
+    an actionable message instead of silently evicting the oldest file.
+    """
+    items = [item for item in (existing or []) if isinstance(item, dict)]
+    if len(items) >= ARTIFACT_MAX_ITEMS:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Vault Resume Storage is full ({ARTIFACT_MAX_ITEMS}/{ARTIFACT_MAX_ITEMS}) — "
+                "delete a saved resume first, or save over an existing one."
+            ),
+        )
+    now = _artifact_timestamp()
+    clean_title = _clean_text(title, RESUME_LABEL_MAX_LEN) or (
+        f"Resume · {now[:16].replace('T', ' ')}"
+    )
+    unit = {
+        "id": str(uuid.uuid4()),
+        "title": clean_title,
+        "createdAt": now,
+        "updatedAt": now,
+        "data": data if isinstance(data, dict) else {},
+        "template": _clean_text(template, 40) or "classic",
+        "profileImage": _clean_text(profileImage, PROFILE_IMAGE_MAX_LEN),
+        "sectionOrder": _clean_section_order(sectionOrder),
+    }
+    return [unit] + items
+
+
+def update_resume_unit(
+    existing: Any,
+    resume_id: Any,
+    *,
+    data: Any,
+    template: Any = None,
+    profileImage: Any = None,
+    sectionOrder: Any = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Atomically overwrite ONE unit IN PLACE — returns ``(items, found)``.
+
+    The payload (+ any provided template/profileImage/sectionOrder override)
+    and ``updatedAt`` are replaced; the resumeId, title, createdAt and the
+    bucket POSITION are all preserved — no duplicate FIFO clones are ever
+    created. Unknown resumeIds return ``found=False`` (the route maps 404).
+    """
+    items = [dict(item) for item in (existing or []) if isinstance(item, dict)]
+    target = str(resume_id or "").strip()
+    for index, item in enumerate(items):
+        if str(item.get("id")) == target:
+            unit = normalize_saved_resume_item(item)
+            updated = dict(unit)
+            if isinstance(data, dict) and data:
+                updated["data"] = data
+            if template is not None:
+                updated["template"] = _clean_text(template, 40) or "classic"
+            if profileImage is not None:
+                updated["profileImage"] = _clean_text(profileImage, PROFILE_IMAGE_MAX_LEN)
+            if sectionOrder is not None:
+                updated["sectionOrder"] = _clean_section_order(sectionOrder)
+            updated["updatedAt"] = _artifact_timestamp()
+            items[index] = updated
+            return items, True
+    return items, False
+
+
+def rename_resume_unit(
+    existing: Any, resume_id: Any, title: Any
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Rename ONE unit IN PLACE — returns ``(items, found)``.
+
+    Only ``title`` changes; ``updatedAt`` stays untouched (a rename is not a
+    content change). Legacy items are migrated to the unit shape on rename
+    (normalize first), keeping their resumeId, payload and timestamps.
+    """
+    items = [dict(item) for item in (existing or []) if isinstance(item, dict)]
+    target = str(resume_id or "").strip()
+    clean_title = _clean_text(title, RESUME_LABEL_MAX_LEN)
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="title is required — nothing to rename to.")
+    for index, item in enumerate(items):
+        if str(item.get("id")) == target:
+            unit = normalize_saved_resume_item(item)
+            unit["title"] = clean_title
+            items[index] = unit
+            return items, True
+    return items, False
+
+
 async def read_artifact_buckets(user_id: str) -> Dict[str, List[Dict[str, Any]]]:
     """Current normalized artifact buckets for a user (empty when no document)."""
     database = _require_database()
@@ -645,7 +832,9 @@ async def write_artifact_buckets(
     artifact write, and an upsert-created document still carries ``user_id``.
     """
     database = _require_database()
-    normalized = sanitize_artifact_buckets(buckets)
+    # Purification — persist the STRICT storage shapes (no legacy alias
+    # duplication of the resume payload); API reads re-add the aliases.
+    normalized = sanitize_artifact_buckets(buckets, aliases=False)
     await database.master_vault.update_one(
         {"user_id": user_id},
         {

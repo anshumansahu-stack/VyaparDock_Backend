@@ -17,10 +17,17 @@ the 1-entry minimums. The model only ever SELECTS — it can never invent,
 rewrite or inject entries.
 
 House pattern (identical to step7/step6): the same NVIDIA NIM client factory
-(``_create_nim_client`` → ``ResumeGeneratorConfigError`` → HTTP 503), model
-resolution (``NVIDIA_RESUME_MODEL`` + one automatic ``NVIDIA_FALLBACK_MODEL``
-retry), ``temperature=0.2`` JSON-object response format and fence-tolerant
-``_extract_json_object`` (→ 502 on unparseable output).
+(``_create_nim_client`` → ``ResumeGeneratorConfigError`` → HTTP 503), the
+multi-provider cascade (``_garud_chain_for``: primary model -> NVIDIA
+fallback -> any configured OpenRouter/Groq/Gemini provider), ``temperature=0.2``
+JSON-object response format and the fence-tolerant ``_garud_json_completion``
+(502 on unparseable output, clean 503 on total gateway exhaustion).
+
+Purification — ZERO DEAD-END GUARANTEE: when every upstream AI gateway fails
+(``GarudGatewayOverloadedError``), this flow degrades to the deterministic
+local matcher (``garud_local_fallback.local_quickcraft_auto_select``) and
+answers **200 OK** with ``fallbackUsed: true`` + ``fallbackReason`` — the
+student's Vault selection never dead-ends on a 502.
 """
 
 from __future__ import annotations
@@ -28,24 +35,28 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 if __package__:
+    from .garud_local_fallback import (
+        LOCAL_FALLBACK_REASON,
+        local_quickcraft_auto_select,
+    )
     from .step6_resumeGenerator import (
-        ResumeGeneratorConfigError,
-        ResumeGeneratorUpstreamError,
+        GarudGatewayOverloadedError,
+        _compact_jd_text,
         _create_nim_client,
-        _extract_json_object,
-        _fallback_model_name,
-        _nim_create_kwargs,
-        _resume_model_name,
+        _garud_chain_for,
+        _garud_json_completion,
     )
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
+    from garud_local_fallback import (
+        LOCAL_FALLBACK_REASON,
+        local_quickcraft_auto_select,
+    )
     from step6_resumeGenerator import (
-        ResumeGeneratorConfigError,
-        ResumeGeneratorUpstreamError,
+        GarudGatewayOverloadedError,
+        _compact_jd_text,
         _create_nim_client,
-        _extract_json_object,
-        _fallback_model_name,
-        _nim_create_kwargs,
-        _resume_model_name,
+        _garud_chain_for,
+        _garud_json_completion,
     )
 
 from auth_session import PERSONAL_DETAILS_KEYS
@@ -70,8 +81,18 @@ QUICKCRAFT_SECTION_MIN = 1
 PERSONAL_DETAILS_SENTINEL_ID = "personalDetails"
 # Vault sections this module reads (the canonical master_vault shape).
 QUICKCRAFT_VAULT_SECTIONS = tuple(QUICKCRAFT_SECTION_CAPS.keys())
-JD_MAX_CHARS = 6000
+# Purification — payload hardening: the JD is whitespace-normalized and
+# cleanly truncated at JD_MAX_CHARS (5,000 — inside the 4,500-6,000 safe
+# band) through the shared step6 helper, so oversized dense JDs can never
+# earn a gateway 502 for the payload.
+JD_MAX_CHARS = 5000
 SUMMARY_MAX_CHARS = 500
+# Purification — dense-JD latency fix: the auto-select completion is a SMALL
+# id-only JSON ({selectedIds, matchSummary} — at most ~24 vault ids), so it
+# gets a dedicated max_tokens cap instead of the 3500-token resume-draft
+# budget. A dense multi-track JD can no longer balloon the generation into a
+# truncated-JSON retry or a multi-minute output (the old symptom).
+AUTO_SELECT_MAX_TOKENS = 900
 
 QUICKCRAFT_SYSTEM_PROMPT = (
     "You are Garud (🦅 The VyaparBot), VyaparDock's QuickCraft auto-select engine. "
@@ -194,7 +215,9 @@ def _build_user_prompt(
 ) -> str:
     """Assemble the grounded prompt: JD + the vault catalog + slot budgets."""
     parts: List[str] = [
-        "TARGET JOB DESCRIPTION:\n```\n" + job_description[:JD_MAX_CHARS] + "\n```"
+        "TARGET JOB DESCRIPTION:\n```\n"
+        + _compact_jd_text(job_description, JD_MAX_CHARS)
+        + "\n```"
     ]
     parts.append("MASTER VAULT CATALOG (select ONLY these exact ids):")
     for section, cap in QUICKCRAFT_SECTION_CAPS.items():
@@ -303,7 +326,11 @@ def generate_quickcraft_auto_select(
     every id exists in the vault (or is the personalDetails sentinel), caps are
     respected after accounting for ``currentCanvasIds``, and every non-empty
     section carries at least one entry. Mirrors the step7/step6 house NIM
-    pattern (client factory → 503, fallback-model retry, JSON extraction → 502).
+    pattern (client factory → 503, provider cascade, JSON extraction → 502).
+
+    When EVERY gateway fails (``GarudGatewayOverloadedError``), the response
+    degrades to the deterministic local matcher with ``fallbackUsed: True`` +
+    ``fallbackReason`` — a valid 200 OK, never a dead-end 502.
     """
     job_description = (request.jobDescription or "").strip()
     if not job_description:
@@ -328,8 +355,6 @@ def generate_quickcraft_auto_select(
 
     warnings: List[str] = []
     client = _create_nim_client()
-    model = _resume_model_name()
-    fallback_model = _fallback_model_name()
     messages = [
         {"role": "system", "content": QUICKCRAFT_SYSTEM_PROMPT},
         {
@@ -337,30 +362,37 @@ def generate_quickcraft_auto_select(
             "content": _build_user_prompt(job_description, labels, placed_by_section),
         },
     ]
+    # Purification — multi-provider cascade (primary -> NVIDIA fallback -> any
+    # configured OpenRouter/Groq/Gemini), empty-response guard, jittered
+    # 0.8s/1.6s backoff and the one-shot stricter-JSON reminder.
+    chain = _garud_chain_for(client)
     try:
-        completion = client.chat.completions.create(**_nim_create_kwargs(model, messages))
-    except Exception as exc:
-        # Upstream error on the primary model -> retry once on the fallback model.
-        if fallback_model and fallback_model != model:
-            try:
-                completion = client.chat.completions.create(
-                    **_nim_create_kwargs(fallback_model, messages)
-                )
-            except Exception as fallback_exc:
-                raise ResumeGeneratorUpstreamError(
-                    f"NVIDIA NIM request failed for model '{model}': {exc}. "
-                    f"Fallback model '{fallback_model}' also failed: {fallback_exc}"
-                ) from fallback_exc
-        else:
-            raise ResumeGeneratorUpstreamError(
-                f"NVIDIA NIM request failed for model '{model}': {exc}"
-            ) from exc
-
-    choices = getattr(completion, "choices", None) or []
-    content = ""
-    if choices:
-        content = getattr(getattr(choices[0], "message", None), "content", "") or ""
-    raw = _extract_json_object(content)
+        raw = _garud_json_completion(
+            client, messages, max_tokens=AUTO_SELECT_MAX_TOKENS, chain=chain
+        )
+    except GarudGatewayOverloadedError as exc:
+        # --- Zero dead-end guarantee ---------------------------------------
+        # EVERY upstream AI gateway failed (502/timeout/empty after the full
+        # cascade). JD->Vault SELECTION does not need an LLM: degrade to the
+        # deterministic local TF-IDF-style matcher (canonicalTags.json +
+        # skillBags + token overlap) and flag the response so the frontend
+        # shows the subtle "fast local mode" info toast. Students are NEVER
+        # blocked by a gateway failure.
+        print(
+            f"[garud] all AI endpoints exhausted ({exc.__class__.__name__}) — "
+            "deterministic local matcher engaged."
+        )
+        selected, summary, fallback_warnings = local_quickcraft_auto_select(
+            job_description, vault, labels, placed_by_section, QUICKCRAFT_SECTION_CAPS
+        )
+        warnings.extend(fallback_warnings)
+        return QuickCraftAutoSelectResponse(
+            selectedIds=selected,
+            matchSummary=summary,
+            warnings=warnings,
+            fallbackUsed=True,
+            fallbackReason=LOCAL_FALLBACK_REASON,
+        )
 
     selected = _prune_selection(raw.get("selectedIds"), labels, placed_by_section, warnings)
     total = sum(len(ids) for ids in selected.values())

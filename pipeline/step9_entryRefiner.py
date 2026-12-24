@@ -48,11 +48,9 @@ if __package__:
         ResumeGeneratorUpstreamError,
         _as_str,
         _create_nim_client,
-        _extract_json_object,
-        _fallback_model_name,
         _format_bullets,
-        _nim_create_kwargs,
-        _resume_model_name,
+        _garud_chain_for,
+        _garud_json_completion,
         _sanitize_skillstack,
     )
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
@@ -61,11 +59,9 @@ else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
         ResumeGeneratorUpstreamError,
         _as_str,
         _create_nim_client,
-        _extract_json_object,
-        _fallback_model_name,
         _format_bullets,
-        _nim_create_kwargs,
-        _resume_model_name,
+        _garud_chain_for,
+        _garud_json_completion,
         _sanitize_skillstack,
     )
 
@@ -288,8 +284,6 @@ def refine_entry(request: EntryRefineRequest) -> EntryRefineResponse:
         )
 
     client = _create_nim_client()
-    model = _resume_model_name()
-    fallback_model = _fallback_model_name()
     entry_facts = json.dumps(entry, ensure_ascii=False)
     messages = [
         {"role": "system", "content": ENTRY_REFINE_SYSTEM_PROMPT},
@@ -307,30 +301,13 @@ def refine_entry(request: EntryRefineRequest) -> EntryRefineResponse:
             ),
         },
     ]
-    try:
-        completion = client.chat.completions.create(**_nim_create_kwargs(model, messages))
-    except Exception as exc:
-        # Upstream error on the primary model -> retry once on the fallback model.
-        if fallback_model and fallback_model != model:
-            try:
-                completion = client.chat.completions.create(
-                    **_nim_create_kwargs(fallback_model, messages)
-                )
-            except Exception as fallback_exc:
-                raise ResumeGeneratorUpstreamError(
-                    f"NVIDIA NIM request failed for model '{model}': {exc}. "
-                    f"Fallback model '{fallback_model}' also failed: {fallback_exc}"
-                ) from fallback_exc
-        else:
-            raise ResumeGeneratorUpstreamError(
-                f"NVIDIA NIM request failed for model '{model}': {exc}"
-            ) from exc
-
-    choices = getattr(completion, "choices", None) or []
-    content = ""
-    if choices:
-        content = getattr(getattr(choices[0], "message", None), "content", "") or ""
-    raw = _extract_json_object(content)
+    # Purification — multi-provider cascade (primary -> NVIDIA fallback ->
+    # configured OpenRouter/Groq/Gemini) + empty-response guard + stricter-JSON
+    # reminder. Total gateway exhaustion raises GarudGatewayOverloadedError —
+    # the route maps it to a clean 503 (bullet rewriting is generative — no
+    # local synthesis exists).
+    chain = _garud_chain_for(client)
+    raw = _garud_json_completion(client, messages, chain=chain)
 
     model_text = _extract_model_text(raw, text_field)
     refined = dict(entry)  # passthrough — every non-description key is preserved

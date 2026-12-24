@@ -27,6 +27,56 @@ except ImportError:  # Use a deterministic standard-library fallback if absent.
 
 
 _TOKEN_RE = re.compile(r"(?u)\b\w+\b")
+
+# --- Purification — dense-JD latency fix --------------------------------------
+# A dense ~350-word multi-track JD (5 engineering tracks × 35+ skills) can
+# name dozens of canonical skills. Only the JD_SKILL_CAP highest-signal
+# canonical skills ride the analysis response (ordered by occurrence count
+# desc, first appearance as tie-break) — the gap lists stay scannable, the
+# payload bounded, and downstream consumers (results page, AI draft grounding)
+# never drown in skill noise. Keyword lists remain complete (uncapped).
+JD_SKILL_CAP = 25
+
+# 1-entry token cache: _first_appearance_index runs inside sort keys
+# (O(K log K) calls) and the surface-form lookups run per skill — the old
+# implementation re-ran _TOKEN_RE.findall(cleaned_jd) on EVERY call
+# (O(K·T) tokenization for K terms over a T-token JD). The cache makes
+# re-tokenization O(1) per call, which is the difference between seconds and
+# minutes on dense multi-track JDs.
+_JD_TOKEN_CACHE: list = []
+
+
+def _jd_tokens(cleaned_jd: str) -> list[str]:
+    """Casefolded JD token list with a 1-entry cache (see _JD_TOKEN_CACHE)."""
+    if not _JD_TOKEN_CACHE or _JD_TOKEN_CACHE[0] != cleaned_jd:
+        _JD_TOKEN_CACHE[:] = [
+            cleaned_jd,
+            [token.casefold() for token in _TOKEN_RE.findall(cleaned_jd)],
+        ]
+    return _JD_TOKEN_CACHE[1]
+
+
+def _spaced_surface_lookup(cleaned_jd: str) -> dict[str, str]:
+    """One-pass map: casefolded token-join -> earliest spaced surface form.
+
+    BATCHED replacement for the per-skill O(T) rescans in
+    :func:`_surface_form_for_skill`: a single pass over the JD registers the
+    3- and 2-token joins per start position (first occurrence wins — the same
+    earliest-start selection the old ``min(spaced_matches)`` scan produced),
+    turning N skill lookups from O(N·T) comparisons into O(T + N) dict hits.
+    """
+    tokens = cleaned_jd.split()
+    lookup: dict[str, str] = {}
+    for start in range(len(tokens)):
+        for width in (3, 2):
+            if start + width > len(tokens):
+                continue
+            key = "".join(tokens[start : start + width]).casefold()
+            if key not in lookup:
+                lookup[key] = " ".join(tokens[start : start + width])
+    return lookup
+
+
 BOILERPLATE_NON_SKILLS: frozenset[str] = frozenset(
     {
         "hiring",
@@ -63,19 +113,14 @@ _FILLER_BIGRAM_TOKENS: frozenset[str] = frozenset(
 
 
 def _surface_form_for_skill(skill: str, cleaned_jd: str) -> str:
-    """Use a spaced JD span for display when it maps to a canonical skill key."""
-    tokens = cleaned_jd.split()
-    spaced_matches: list[tuple[int, int, str]] = []
-    for start in range(len(tokens)):
-        for width in (3, 2):
-            if start + width > len(tokens):
-                continue
-            span = tokens[start : start + width]
-            if "".join(span).casefold() == skill.casefold():
-                spaced_matches.append((start, -width, " ".join(span)))
-    if spaced_matches:
-        return min(spaced_matches)[2]
-    return skill
+    """Use a spaced JD span for display when it maps to a canonical skill key.
+
+    Convenience wrapper over :func:`_spaced_surface_lookup` (kept for the
+    self-tests and single-skill callers); hot paths inside
+    :func:`analyze_keyword_gaps` build the lookup ONCE and reuse it for every
+    skill instead of rescanning the JD per skill.
+    """
+    return _spaced_surface_lookup(cleaned_jd).get(skill.casefold(), skill)
 
 
 def _skill_surface_tokens(cleaned_jd: str, skills: set[str]) -> set[str]:
@@ -89,7 +134,7 @@ def _skill_surface_tokens(cleaned_jd: str, skills: set[str]) -> set[str]:
 
 def _first_appearance_index(term: str, cleaned_jd: str) -> int:
     """Return the first JD token offset for a unigram or contiguous n-gram."""
-    tokens = [token.casefold() for token in _TOKEN_RE.findall(cleaned_jd)]
+    tokens = _jd_tokens(cleaned_jd)
     phrase = tuple(token.casefold() for token in term.split())
     width = len(phrase)
     for start in range(max(0, len(tokens) - width + 1)):
@@ -367,10 +412,14 @@ def _skill_fragment_tokens(cleaned_jd: str, skills: set[str]) -> set[str]:
     components of multi-word skills (``power``/``bi`` in ``power bi``) are
     returned so they are stripped from keyword lists. Generic words such as
     ``data`` are exempt so phrases like ``data analyst`` survive.
+
+    The spaced surface lookup is built ONCE for the whole skill set (batched
+    matching) instead of rescanning the JD per skill.
     """
     fragments: set[str] = set()
+    surface_lookup = _spaced_surface_lookup(cleaned_jd)
     for skill in skills:
-        surface = _surface_form_for_skill(skill, cleaned_jd)
+        surface = surface_lookup.get(skill.casefold(), skill)
         for token in surface.split():
             token = token.casefold()
             if token in _GENERIC_SKILL_TOKENS:
@@ -475,7 +524,8 @@ def analyze_keyword_gaps(
 
     Skill identification and ordering of skill occurrences come directly from
     :func:`extract_skills` imported from ``scorer``. JD skills are ranked by
-    occurrence count, and displayed using spaced forms found in the JD.
+    occurrence count, capped at the ``JD_SKILL_CAP`` (25) highest-signal
+    canonical skills, and displayed using spaced forms found in the JD.
 
     Args:
         cleaned_resume: Normalized resume text.
@@ -521,9 +571,17 @@ def analyze_keyword_gaps(
         jd_skill_counts,
         key=lambda skill: (-jd_skill_counts[skill], first_appearance[skill]),
     )
+    # Purification — dense-JD latency fix: cap the extracted JD skills at the
+    # JD_SKILL_CAP (25) highest-signal canonical skills (occurrence count desc,
+    # first appearance tie-break) BEFORE any surface/boilerplate processing,
+    # so a 5-track 35+ skill JD stays fast and the response bounded.
+    ordered_unique_skills = ordered_unique_skills[:JD_SKILL_CAP]
 
+    # One batched surface lookup for the whole skill set (instead of a per-skill
+    # O(T) JD rescan in _surface_form_for_skill).
+    surface_lookup = _spaced_surface_lookup(cleaned_jd)
     skill_surfaces = {
-        skill: _surface_form_for_skill(skill, cleaned_jd)
+        skill: surface_lookup.get(skill.casefold(), skill)
         for skill in ordered_unique_skills
     }
     non_boilerplate_missing_skills = [

@@ -42,13 +42,21 @@ Environment variables:
 - ``NVIDIA_FALLBACK_MODEL`` (optional, default ``google/gemma-3-12b-it``) —
   retried automatically (without the Qwen ``enable_thinking`` extra body) when
   the primary model errors upstream.
+- Optional secondary providers — the multi-provider cascade (each used ONLY
+  when its key is configured): ``OPENROUTER_API_KEY`` / ``GROQ_API_KEY`` /
+  ``GEMINI_API_KEY`` (+ ``*_BASE_URL`` / ``*_MODEL`` overrides). When the
+  primary NVIDIA gateway returns 502/503/504/429, times out, or returns an
+  empty response, Garud cascades through every configured provider with short
+  jittered backoff before the request fails.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -84,6 +92,19 @@ DEFAULT_NVIDIA_MODEL = "qwen/qwen4-35b-a3b"
 DEFAULT_FALLBACK_NVIDIA_MODEL = "google/gemma-3-12b-it"
 RESUME_TEMPERATURE = 0.2
 RESUME_MAX_TOKENS = 3500
+
+# --- Purification — dense-JD latency fix (NIM client hardening) ----------------
+# A dense ~350-word multi-track JD used to stall for 4-5 minutes: the OpenAI
+# SDK defaults to a 600s per-request timeout AND max_retries=2 (up to 3 HTTP
+# attempts), and the app layers ONE automatic fallback-model retry on top —
+# worst case ≈ 2 models × 3 attempts × 600s of silent hanging. The client is
+# now hard-capped at NIM_TIMEOUT_SECONDS per attempt with ZERO SDK-level
+# retries: the app's single fallback-model retry is the only retry, so a user
+# request costs at most 2 × 25s upstream. NIM_TIMEOUT_SECONDS is env-
+# overridable (NIM_TIMEOUT_SECONDS) but always clamped to <= 25s.
+NIM_TIMEOUT_SECONDS = 25.0
+NIM_MAX_RETRIES = 0
+NIM_TIMEOUT_MAX_SECONDS = 25.0
 
 VERIFY_TAG = "[VERIFY]"
 # Legacy quarantine category: the sanitizer strips it out of technicalskills
@@ -216,6 +237,19 @@ class ResumeGeneratorConfigError(RuntimeError):
 
 class ResumeGeneratorUpstreamError(RuntimeError):
     """The upstream model call failed or its output was not parseable JSON. Maps to HTTP 502."""
+
+
+class GarudGatewayOverloadedError(ResumeGeneratorUpstreamError):
+    """EVERY configured Garud endpoint failed with a gateway-class error
+    (HTTP 502/503/504/429, network timeout or an empty response) after the
+    full provider/model cascade.
+
+    Maps to HTTP 503 carrying the clean, student-safe message
+    ``"AI gateway temporarily overloaded on this network. Please retry in a
+    few seconds."`` (+ the attempt history) — never a raw 502/HTML traceback.
+    The QuickCraft auto-select flow catches THIS class and degrades to the
+    deterministic local matcher instead (200 OK + ``fallbackUsed: true``).
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +865,49 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
 # ---------------------------------------------------------------------------
 
 _MAX_RESUME_TEXT_CHARS = 12000
-_MAX_JD_CHARS = 6000
+# Purification — payload hardening: the raw JD is whitespace-normalized and
+# cleanly truncated at JD_PROMPT_MAX_CHARS (5,000 — inside the 4,500-6,000
+# character safe band) BEFORE it joins a prompt, so an oversized dense-JD
+# payload can never make an upstream gateway drop the request with a raw
+# 502 Bad Gateway.
+JD_PROMPT_MAX_CHARS = 5000
+
+
+def _normalize_whitespace(text: Any) -> str:
+    """Collapse every whitespace run (newlines/tabs/multiple spaces) to one."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _compact_jd_text(text: Any, ceiling: int = JD_PROMPT_MAX_CHARS) -> str:
+    """Normalize + cleanly truncate raw JD input for prompt payloads.
+
+    Whitespace is normalized FIRST (dense multi-track JDs arrive with heavy
+    blank-line runs that inflate the payload and can earn gateway 502s), then
+    the text is cut at the safe character ceiling on a CLEAN boundary — the
+    last sentence terminator when it lands late enough (>= 70% of the
+    ceiling), else the last word boundary — so the model never receives a
+    half word.
+    """
+    normalized = _normalize_whitespace(text)
+    if len(normalized) <= ceiling:
+        return normalized
+    cut = normalized[:ceiling]
+    for separator in (". ", "; ", "! ", "? "):
+        index = cut.rfind(separator)
+        if index >= int(ceiling * 0.7):
+            return cut[: index + 1].rstrip()
+    index = cut.rfind(" ")
+    if index >= int(ceiling * 0.7):
+        cut = cut[:index]
+    return cut.rstrip()
+
+
+def _compact_prompt(text: str) -> str:
+    """Light prompt compaction: collapse 3+ blank-line runs and strip trailing
+    whitespace per line. Purely cosmetic byte reduction — the schema/rules
+    text itself is never altered."""
+    collapsed = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", text)
+    return "\n".join(line.rstrip() for line in collapsed.split("\n")).strip()
 
 RESUME_DRAFT_JSON_SCHEMA = """
 You must respond with a single JSON object (and nothing else) that uses EXACTLY
@@ -892,7 +968,7 @@ Hard output rules:
 def _build_system_prompt(mode: str) -> str:
     """Mode-aware system prompt: ``"initial"`` (Iteration 1) or ``"refine"`` (2+)."""
     if mode == "refine":
-        return (
+        return _compact_prompt(
             "You are VyaparDock's resume drafting engine in ITERATIVE REFINEMENT mode. You "
             "evolve an existing resume JSON for the Create_Resume form.\n"
             + RESUME_DRAFT_JSON_SCHEMA
@@ -917,7 +993,7 @@ def _build_system_prompt(mode: str) -> str:
             "supported by neither the current draft nor the resume text.\n"
             "- Respond with ONLY the JSON object. No markdown fences, no commentary."
         )
-    return (
+    return _compact_prompt(
         "You are VyaparDock's resume drafting engine. You turn raw resume text into a "
         "strictly source-grounded, job-tailored resume JSON for the Create_Resume form.\n"
         + RESUME_DRAFT_JSON_SCHEMA
@@ -940,7 +1016,7 @@ def _build_initial_user_prompt(request: ResumeDraftRequest) -> str:
     matched = ", ".join(request.matched_skills) or "(none)"
     missing = ", ".join(request.missing_skills) or "(none)"
     resume_text = (request.resume_text or "")[:_MAX_RESUME_TEXT_CHARS]
-    jd = request.job_description[:_MAX_JD_CHARS]
+    jd = _compact_jd_text(request.job_description)
     return (
         f"TARGET JOB TITLE: {request.job_title or '(not provided)'}\n\n"
         f"JOB DESCRIPTION:\n{jd}\n\n"
@@ -967,7 +1043,7 @@ def _build_refinement_user_prompt(request: ResumeDraftRequest) -> str:
         "Polish the draft: keep it schema-valid and grounded, and improve the bullet phrasing."
     )
     resume_text = (request.resume_text or "")[:_MAX_RESUME_TEXT_CHARS]
-    jd = request.job_description[:_MAX_JD_CHARS]
+    jd = _compact_jd_text(request.job_description)
     if resume_text.strip():
         background = (
             "ORIGINAL RESUME TEXT (read-only background for fact verification ONLY — the "
@@ -1017,7 +1093,247 @@ def _create_nim_client() -> Any:
             "calling POST /generate-resume-draft."
         )
     base_url = (os.getenv("NVIDIA_BASE_URL") or DEFAULT_NVIDIA_BASE_URL).strip() or DEFAULT_NVIDIA_BASE_URL
-    return OpenAI(base_url=base_url, api_key=api_key)
+    return OpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        timeout=_nim_timeout_seconds(),
+        max_retries=NIM_MAX_RETRIES,
+    )
+
+
+def _nim_timeout_seconds() -> float:
+    """Per-request NIM timeout in seconds — env-overridable, clamped to <= 25s.
+
+    Malformed or non-positive values fall back to :data:`NIM_TIMEOUT_SECONDS`;
+    values above :data:`NIM_TIMEOUT_MAX_SECONDS` are clamped down so a stray
+    env value can never reintroduce multi-minute stalls on dense JDs.
+    """
+    raw = (os.getenv("NIM_TIMEOUT_SECONDS") or "").strip()
+    if not raw:
+        return NIM_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return NIM_TIMEOUT_SECONDS
+    if value <= 0:
+        return NIM_TIMEOUT_SECONDS
+    return min(value, NIM_TIMEOUT_MAX_SECONDS)
+
+
+def _nim_failure_hint(exc: Exception) -> str:
+    """Clean, timeout-aware upstream-failure text for the 503/502 mapping."""
+    if isinstance(exc, _GarudEmptyResponseError):
+        return "The model returned an empty response (no content / missing choices)."
+    if "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower():
+        return (
+            f"The AI provider timed out (limit {NIM_TIMEOUT_SECONDS:.0f}s per attempt) "
+            "while processing this job description — please retry."
+        )
+    return str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Purification — multi-provider Garud cascade for dense JDs / shared networks
+# ---------------------------------------------------------------------------
+# Dense multi-track JDs on shared campus NAT IPs intermittently earn a raw
+# 502 Bad Gateway, a throttled 429, a gateway timeout or an EMPTY completion
+# from the upstream provider. EVERY Garud provider call therefore rides
+# ``_garud_chat_completion``: up to 3 attempts with PROGRESSIVE per-request
+# timeouts (20s -> 35s -> 45s), JITTERED backoff (0.8s / 1.6s bases) and a
+# provider/model CASCADE — each retryable failure moves to the NEXT endpoint
+# (primary model -> NVIDIA fallback model -> any configured OpenRouter/Groq/
+# Gemini provider) instead of hammering the same dead one. Empty/whitespace
+# completions and missing ``choices`` are treated as retryable failures too.
+# Every attempt logs "[garud] attempt N/3 ..."; total gateway-class exhaustion
+# raises :class:`GarudGatewayOverloadedError` (clean HTTP 503), while
+# non-retryable errors (400/401/...) still fail fast.
+GARUD_RETRY_TIMEOUTS: Tuple[float, ...] = (20.0, 35.0, 45.0)
+# Jittered backoff bases — the jitter band keeps concurrent students behind
+# the same throttled gateway from retrying in lockstep.
+GARUD_RETRY_BACKOFFS: Tuple[float, ...] = (0.8, 1.6)
+GARUD_RETRY_JITTER: Tuple[float, float] = (0.85, 1.15)
+# 502 Bad Gateway IS retryable: the cascade must move to the next
+# model/provider instead of dead-ending on a flaky gateway.
+GARUD_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+GARUD_GATEWAY_OVERLOADED_MESSAGE = (
+    "AI gateway temporarily overloaded on this network. Please retry in a few seconds."
+)
+
+# Optional secondary AI providers — the multi-provider cascade. When the
+# primary NVIDIA gateway fails in a gateway-class way, Garud cycles through
+# EVERY provider whose key is present in .env (OpenRouter -> Groq -> Gemini,
+# each over its own OpenAI-compatible endpoint). Unconfigured providers are
+# simply skipped, so a NVIDIA-only deployment behaves exactly as before.
+GARUD_PROVIDER_SPECS: Tuple[Dict[str, str], ...] = (
+    {
+        "key_env": "OPENROUTER_API_KEY",
+        "base_env": "OPENROUTER_BASE_URL",
+        "default_base": "https://openrouter.ai/api/v1",
+        "model_env": "OPENROUTER_MODEL",
+        "default_model": "meta-llama/llama-3.3-70b-instruct",
+    },
+    {
+        "key_env": "GROQ_API_KEY",
+        "base_env": "GROQ_BASE_URL",
+        "default_base": "https://api.groq.com/openai/v1",
+        "model_env": "GROQ_MODEL",
+        "default_model": "llama-3.3-70b-versatile",
+    },
+    {
+        "key_env": "GEMINI_API_KEY",
+        "base_env": "GEMINI_BASE_URL",
+        "default_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model_env": "GEMINI_MODEL",
+        "default_model": "gemini-2.0-flash",
+    },
+)
+
+
+class _GarudEmptyResponseError(RuntimeError):
+    """Internal sentinel: a completion carried no usable content (empty or
+    whitespace-only body, or missing ``choices``). Always retryable — the
+    cascade moves to the next model/provider instead of failing or hammering
+    the same dead endpoint."""
+
+
+def _is_retryable_garud_error(exc: Exception) -> bool:
+    """Timeouts + empty responses + HTTP 429/502/503/504 are retryable;
+    other errors (400/401/...) fail fast."""
+    if isinstance(exc, _GarudEmptyResponseError):
+        return True
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "timed out" in str(exc).lower():
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in GARUD_RETRYABLE_STATUSES
+
+
+def _jittered_backoff(base_seconds: float) -> float:
+    """Jitter a backoff base so concurrent students never retry in lockstep."""
+    low, high = GARUD_RETRY_JITTER
+    return round(base_seconds * random.uniform(low, high), 2)
+
+
+def _completion_content(completion: Any) -> str:
+    """Extract ``choices[0].message.content`` (empty string when missing)."""
+    choices = getattr(completion, "choices", None) or []
+    if not choices:
+        return ""
+    return str(getattr(getattr(choices[0], "message", None), "content", "") or "")
+
+
+def _garud_chat_completion(
+    client: Any,
+    messages: List[Dict[str, str]],
+    *,
+    max_tokens: int = RESUME_MAX_TOKENS,
+    chain: List[Tuple[Any, str]] | None = None,
+) -> Any:
+    """Cascade-retry wrapper around ONE Garud chat-completions call.
+
+    ``chain`` is the ordered ``[(client, model)]`` endpoint cascade built by
+    :func:`_garud_chain_for` (primary model -> NVIDIA fallback -> any
+    configured OpenRouter/Groq/Gemini provider). When ``chain`` is omitted the
+    legacy single-client behaviour applies (primary model, then the NVIDIA
+    fallback model) — the test seam used by the Step 22/23 suites.
+
+    Each attempt uses the next endpoint in the cascade (a dead endpoint is
+    NEVER hammered twice in a row while a fresh one remains) with the
+    progressive per-request timeout schedule and a short JITTERED backoff.
+    An empty/whitespace completion or missing ``choices`` counts as a
+    retryable failure and also moves to the next endpoint. Returns the first
+    successful completion; raises :class:`GarudGatewayOverloadedError`
+    (clean HTTP 503) ONLY after every attempt failed with gateway-class
+    errors, or :class:`ResumeGeneratorUpstreamError` (HTTP 502) when a
+    non-retryable error (400/401/...) ended the cascade — both carrying the
+    full attempt history.
+    """
+    if chain:
+        endpoints = [(endpoint_client, endpoint_model) for endpoint_client, endpoint_model in chain]
+    else:
+        primary_model = _resume_model_name()
+        fallback_model = _fallback_model_name()
+        endpoints = [(client, primary_model)]
+        if fallback_model and fallback_model != primary_model:
+            endpoints.append((client, fallback_model))
+    total_attempts = len(GARUD_RETRY_TIMEOUTS)
+    # A short cascade still gets the full progressive-timeout budget: the
+    # last endpoint gets the remaining attempts (never an empty slot).
+    while len(endpoints) < total_attempts:
+        endpoints.append(endpoints[-1] if endpoints else (client, _resume_model_name()))
+    attempt_log: List[str] = []
+    last_exc: Exception | None = None
+    non_retryable_failure = False
+    for attempt in range(1, total_attempts + 1):
+        timeout_s = GARUD_RETRY_TIMEOUTS[attempt - 1]
+        attempt_client, attempt_model = endpoints[attempt - 1]
+        try:
+            completion = attempt_client.chat.completions.create(
+                **_nim_create_kwargs(attempt_model, messages, max_tokens=max_tokens),
+                timeout=timeout_s,
+            )
+            if not _completion_content(completion).strip():
+                # Empty-response guard: a throttled/free-tier endpoint can
+                # answer 200 OK with an empty body — never accept it, move
+                # to the next endpoint instead of failing downstream.
+                raise _GarudEmptyResponseError(
+                    "The model returned an empty response."
+                )
+            if attempt > 1:
+                print(
+                    f"[garud] attempt {attempt}/{total_attempts} succeeded on '{attempt_model}'."
+                )
+            return completion
+        except Exception as exc:  # mapped to a structured 503/502 below
+            last_exc = exc
+            retryable = _is_retryable_garud_error(exc)
+            timed_out = (
+                "timeout" in type(exc).__name__.lower()
+                or "timed out" in str(exc).lower()
+            )
+            empty_response = isinstance(exc, _GarudEmptyResponseError)
+            attempt_log.append(
+                f"attempt {attempt}/{total_attempts} ({attempt_model}, {timeout_s:.0f}s budget): "
+                f"{_nim_failure_hint(exc)}"
+            )
+            if not retryable or attempt >= total_attempts:
+                non_retryable_failure = not retryable
+                break
+            backoff_s = _jittered_backoff(
+                GARUD_RETRY_BACKOFFS[min(attempt - 1, len(GARUD_RETRY_BACKOFFS) - 1)]
+            )
+            if timed_out:
+                print(
+                    f"[garud] attempt {attempt}/{total_attempts} timed out after {timeout_s:.0f}s, "
+                    f"retrying in {backoff_s:.2f}s..."
+                )
+            elif empty_response:
+                print(
+                    f"[garud] attempt {attempt}/{total_attempts} returned an empty response, "
+                    f"moving to the next model — retrying in {backoff_s:.2f}s..."
+                )
+            else:
+                print(
+                    f"[garud] attempt {attempt}/{total_attempts} hit a retryable upstream status "
+                    f"(cycling to the next model), retrying in {backoff_s:.2f}s..."
+                )
+            time.sleep(backoff_s)
+    used_attempts = len(attempt_log)
+    schedule = " -> ".join(f"{t:.0f}s" for t in GARUD_RETRY_TIMEOUTS)
+    history = " | ".join(attempt_log)
+    if non_retryable_failure:
+        raise ResumeGeneratorUpstreamError(
+            f"Garud AI processing failed after {used_attempts} attempt(s) "
+            f"({schedule} progressive timeouts): {history}. "
+            "Your JD and draft are safe — please retry, or try a shorter JD if this persists."
+        ) from last_exc
+    raise GarudGatewayOverloadedError(
+        f"{GARUD_GATEWAY_OVERLOADED_MESSAGE} Garud exhausted {used_attempts} attempts "
+        f"({schedule} progressive timeouts): {history}. "
+        "Your JD and draft are safe — nothing was lost."
+    ) from last_exc
 
 
 def _resume_model_name() -> str:
@@ -1031,6 +1347,95 @@ def _fallback_model_name() -> str:
     ).strip() or DEFAULT_FALLBACK_NVIDIA_MODEL
 
 
+def _garud_chain_for(primary_client: Any) -> List[Tuple[Any, str]]:
+    """Build the ordered ``[(client, model)]`` cascade for one request.
+
+    Order: the NVIDIA primary model -> the NVIDIA fallback model (when it
+    differs) -> EVERY secondary provider whose key is configured in the
+    environment (OpenRouter -> Groq -> Gemini, each over its own
+    OpenAI-compatible endpoint and ``*_MODEL`` override). Providers without a
+    key are skipped, so a NVIDIA-only deployment yields exactly the legacy
+    two-model chain. A retryable failure on one endpoint moves to the NEXT
+    endpoint — the cascade never keeps hammering the same dead one.
+    """
+    primary_model = _resume_model_name()
+    chain: List[Tuple[Any, str]] = [(primary_client, primary_model)]
+    fallback_model = _fallback_model_name()
+    if fallback_model and fallback_model != primary_model:
+        chain.append((primary_client, fallback_model))
+    seen_models = {model for _client, model in chain}
+    for spec in GARUD_PROVIDER_SPECS:
+        api_key = (os.getenv(spec["key_env"]) or "").strip()
+        if not api_key:
+            continue
+        model = (
+            (os.getenv(spec["model_env"]) or "").strip() or spec["default_model"]
+        )
+        if model in seen_models:
+            continue
+        base_url = (
+            (os.getenv(spec["base_env"]) or "").strip() or spec["default_base"]
+        )
+        provider_client = OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=_nim_timeout_seconds(),
+            max_retries=NIM_MAX_RETRIES,
+        )
+        chain.append((provider_client, model))
+        seen_models.add(model)
+    return chain
+
+
+# One-shot stricter-JSON reminder appended when the model's first completion
+# could not be parsed (markdown fences / leading-trailing prose already get
+# stripped by ``_extract_json_object`` before this fires).
+GARUD_JSON_STRICT_REMINDER = (
+    "Your previous response could not be parsed as JSON. Respond again with "
+    "ONLY a single valid JSON object — no markdown fences, no prose before or "
+    "after, no trailing commas, no comments. Follow the exact schema from the "
+    "system prompt."
+)
+
+
+def _garud_json_completion(
+    client: Any,
+    messages: List[Dict[str, str]],
+    *,
+    max_tokens: int = RESUME_MAX_TOKENS,
+    chain: List[Tuple[Any, str]] | None = None,
+) -> Dict[str, Any]:
+    """Cascade completion + JSON extraction + ONE stricter-JSON retry.
+
+    Runs :func:`_garud_chat_completion` (empty-response guarded), extracts
+    the content and parses it with the fence/prose-tolerant
+    :func:`_extract_json_object`. When parsing fails, the call is retried
+    EXACTLY ONCE with the stricter JSON reminder appended (the bad completion
+    rides back as an ``assistant`` turn), then re-parsed. A second parse
+    failure raises the plain :class:`ResumeGeneratorUpstreamError` (HTTP 502
+    — unparseable output, NOT a gateway failure).
+    """
+    completion = _garud_chat_completion(
+        client, messages, max_tokens=max_tokens, chain=chain
+    )
+    content = _completion_content(completion)
+    try:
+        return _extract_json_object(content)
+    except ResumeGeneratorUpstreamError as parse_exc:
+        print(
+            "[garud] JSON parse failed — retrying once with a stricter JSON reminder..."
+        )
+        reminder_messages = list(messages) + [
+            {"role": "assistant", "content": content or ""},
+            {"role": "user", "content": GARUD_JSON_STRICT_REMINDER},
+        ]
+        retry_completion = _garud_chat_completion(
+            client, reminder_messages, max_tokens=max_tokens, chain=chain
+        )
+        retry_content = _completion_content(retry_completion)
+        return _extract_json_object(retry_content)
+
+
 def _is_qwen_model(model: str) -> bool:
     """True when the model id refers to a Qwen-family NIM deployment.
 
@@ -1041,19 +1446,28 @@ def _is_qwen_model(model: str) -> bool:
     return "qwen" in model.lower()
 
 
-def _nim_create_kwargs(model: str, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+def _nim_create_kwargs(
+    model: str,
+    messages: List[Dict[str, str]],
+    max_tokens: int = RESUME_MAX_TOKENS,
+) -> Dict[str, Any]:
     """Build the ``chat.completions.create`` kwargs for one model attempt.
 
     Qwen models additionally get ``extra_body={"chat_template_kwargs":
     {"enable_thinking": False}}`` so the completion always carries a non-None
     ``message.content``; the fallback (Gemma) path omits ``extra_body`` because
     NIM rejects the Qwen-only chat-template kwarg for non-Qwen models.
+
+    ``max_tokens`` is parameterized (Purification): callers whose expected
+    output is small (e.g. the QuickCraft auto-select id-only JSON) pass a
+    dedicated cap so a dense JD can never balloon the completion into a
+    truncated-JSON / multi-minute generation.
     """
     kwargs: Dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": RESUME_TEMPERATURE,
-        "max_tokens": RESUME_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }
     if _is_qwen_model(model):
@@ -1264,14 +1678,16 @@ def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
     surgically, and deterministically preserves every prior skill. The raw
     model JSON is always passed through :func:`sanitize_resume_draft`.
 
-    If the primary model (``NVIDIA_RESUME_MODEL``, default Qwen) errors upstream,
-    the call is retried once with ``NVIDIA_FALLBACK_MODEL`` (default Gemma, no
-    Qwen ``extra_body``); the resulting :class:`ResumeGeneratorUpstreamError`
-    (mapped to HTTP 502) always carries the exact upstream exception text.
+    Purification — the call rides the full multi-provider cascade
+    (``_garud_chain_for``: primary model -> NVIDIA fallback -> any configured
+    OpenRouter/Groq/Gemini provider) with the empty-response guard, jittered
+    0.8s/1.6s backoff and the one-shot stricter-JSON reminder. Total gateway
+    exhaustion raises :class:`GarudGatewayOverloadedError`, which ``main.py``
+    maps to a clean HTTP 503 ("AI gateway temporarily overloaded on this
+    network. Please retry in a few seconds.") — never a raw 502/HTML
+    traceback (draft synthesis is generative — no local fallback exists).
     """
     client = _create_nim_client()
-    model = _resume_model_name()
-    fallback_model = _fallback_model_name()
     is_refinement = request.current_draft is not None
     user_prompt = (
         _build_refinement_user_prompt(request)
@@ -1282,30 +1698,9 @@ def generate_resume_draft(request: ResumeDraftRequest) -> ResumeDraftResponse:
         {"role": "system", "content": _build_system_prompt("refine" if is_refinement else "initial")},
         {"role": "user", "content": user_prompt},
     ]
-    try:
-        completion = client.chat.completions.create(**_nim_create_kwargs(model, messages))
-    except Exception as exc:
-        # Upstream error on the primary model -> retry once on the fallback model.
-        if fallback_model and fallback_model != model:
-            try:
-                completion = client.chat.completions.create(
-                    **_nim_create_kwargs(fallback_model, messages)
-                )
-            except Exception as fallback_exc:
-                raise ResumeGeneratorUpstreamError(
-                    f"NVIDIA NIM request failed for model '{model}': {exc}. "
-                    f"Fallback model '{fallback_model}' also failed: {fallback_exc}"
-                ) from fallback_exc
-        else:
-            raise ResumeGeneratorUpstreamError(
-                f"NVIDIA NIM request failed for model '{model}': {exc}"
-            ) from exc
-
-    choices = getattr(completion, "choices", None) or []
-    content = ""
-    if choices:
-        content = getattr(getattr(choices[0], "message", None), "content", "") or ""
-    raw = _extract_json_object(content)
+    # Purification — multi-provider cascade + empty-response guard + stricter-JSON retry.
+    chain = _garud_chain_for(client)
+    raw = _garud_json_completion(client, messages, max_tokens=RESUME_MAX_TOKENS, chain=chain)
     draft, warnings, suggested_groups = sanitize_resume_draft(raw)
     iteration = _iteration_number(request)
 

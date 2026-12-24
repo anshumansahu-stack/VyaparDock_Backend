@@ -1492,8 +1492,11 @@ def test_step13_quickcraft_auto_select():
         ok = http.post(url, json={"jobDescription": jd, "vault": vault})
     assert ok.status_code == 200, f"Step 13 failed: 200-flow status {ok.status_code}: {ok.text}"
     body = ok.json()
-    assert set(body.keys()) == {"selectedIds", "matchSummary", "warnings"}, (
-        "Step 13 failed: response contract keys"
+    assert set(body.keys()) == {
+        "selectedIds", "matchSummary", "warnings", "fallbackUsed", "fallbackReason",
+    }, "Step 13 failed: response contract keys"
+    assert body["fallbackUsed"] is False, (
+        "Step 13 failed: the healthy AI path must not flag the local fallback"
     )
     # Every HTTP-returned id is vault-only, caps hold, sentinel present.
     http_universe_ok = all(
@@ -3804,3 +3807,900 @@ def test_step20_mongo_cold_start_and_anshuman_vault():
 
 
 test_step20_mongo_cold_start_and_anshuman_vault()
+# ===========================================================================
+# Step 21 (Purification): dense multi-track JD latency + skill-cap behaviour
+# (the /karman_o_meter analysis path), the strict NIM client timeout (25s max,
+# zero SDK retries) and the QuickCraft auto-select oversized-output guard.
+# Fully offline — the OpenAI seam is patched, no network calls.
+# ===========================================================================
+def test_step21_dense_jd_latency_and_skill_cap():
+    import os
+    import time
+    from unittest.mock import MagicMock, patch
+
+    import step4_keywordGap as step4
+    import step6_resumeGenerator as step6
+    import step8_quickcraftAutoSelect as step8
+    from auth_vault_schemas import QuickCraftAutoSelectRequest
+    from step3_scorer import APPROVED_SKILLS
+
+    print("\n===== STEP 21: DENSE-JD LATENCY + SKILL CAP + NIM TIMEOUTS =====")
+
+    # --- 1. NIM client: strict 25s-per-attempt timeout + ZERO SDK retries ----
+    # The old client used the OpenAI SDK defaults (600s timeout × 3 attempts,
+    # stacked with the app's fallback-model retry) — the 4-5 minute stall on
+    # dense JDs. Each user request now costs at most 2 × 25s upstream.
+    with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}, clear=False), \
+         patch.object(step6, "OpenAI") as mock_openai:
+        step6._create_nim_client()
+        kwargs = mock_openai.call_args.kwargs
+        assert kwargs["timeout"] == step6.NIM_TIMEOUT_SECONDS == 25.0, (
+            f"Step 21 failed: NIM timeout {kwargs['timeout']} != 25.0"
+        )
+        assert kwargs["max_retries"] == step6.NIM_MAX_RETRIES == 0, (
+            f"Step 21 failed: SDK retries {kwargs['max_retries']} != 0"
+        )
+
+    # Env override clamped to the 25s max; malformed / non-positive fall back.
+    for raw_value, expected in (("12", 12.0), ("999", 25.0), ("banana", 25.0), ("-3", 25.0)):
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key", "NIM_TIMEOUT_SECONDS": raw_value},
+                        clear=False), patch.object(step6, "OpenAI") as mock_openai:
+            step6._create_nim_client()
+            assert mock_openai.call_args.kwargs["timeout"] == expected, (
+                f"Step 21 failed: NIM_TIMEOUT_SECONDS={raw_value!r} -> "
+                f"{mock_openai.call_args.kwargs['timeout']} != {expected}"
+            )
+
+    # --- 2. _nim_create_kwargs: parameterized max_tokens (draft vs auto-select)
+    messages = [{"role": "user", "content": "x"}]
+    draft_kwargs = step6._nim_create_kwargs("test-model", messages)
+    assert draft_kwargs["max_tokens"] == step6.RESUME_MAX_TOKENS == 3500, (
+        "Step 21 failed: draft max_tokens default changed"
+    )
+    select_kwargs = step6._nim_create_kwargs(
+        "test-model", messages, max_tokens=step8.AUTO_SELECT_MAX_TOKENS
+    )
+    assert select_kwargs["max_tokens"] == step8.AUTO_SELECT_MAX_TOKENS == 900, (
+        "Step 21 failed: auto-select max_tokens cap"
+    )
+    # --- 3. Auto-select rides the small output cap end-to-end (dense JD) -----
+    dense_jd = (
+        "We are hiring five engineering tracks. " + " ".join(
+            sorted(s for s in APPROVED_SKILLS if len(s) >= 4)[:40]
+        ) * 2 + " Fast delivery, strong ownership, collaboration and clear "
+        "communication are expected across every track and squad daily."
+    )
+    fake_client = MagicMock()
+    captured_kwargs = {}
+
+    def fake_create(**kwargs):
+        captured_kwargs.update(kwargs)
+        choice = MagicMock()
+        choice.message.content = '{"selectedIds": {}, "matchSummary": "ok"}'
+        completion = MagicMock()
+        completion.choices = [choice]
+        return completion
+
+    fake_client.chat.completions.create = MagicMock(side_effect=fake_create)
+    step8_vault = {
+        "personalDetails": {"firstname": "Ada", "lastname": "L", "currRole": "Analyst"},
+        "education": [{"vault_id": "edu-1", "organisation": "IIT", "degree": "B.Tech"}],
+        "experiences": [{"vault_id": "exp-1", "jobtitle": "Analyst", "employer": "Acme"}],
+        "projects": [{"vault_id": "proj-1", "projecttitle": "Dash"}],
+        "technicalSkills": [{"vault_id": "skill-1", "category": "Languages", "skillList": ["Python"]}],
+        "responsibilities": [{"vault_id": "por-1", "position": "Lead", "organisation": "Club"}],
+        "achievements": [{"vault_id": "ach-1", "achtitle": "Winner"}],
+    }
+    select_request = QuickCraftAutoSelectRequest(jobDescription=dense_jd, currentCanvasIds=[])
+    with patch.object(step8, "_create_nim_client", return_value=fake_client):
+        select_response = step8.generate_quickcraft_auto_select(select_request, step8_vault)
+    assert captured_kwargs.get("max_tokens") == step8.AUTO_SELECT_MAX_TOKENS, (
+        f"Step 21 failed: auto-select create kwargs {captured_kwargs.get('max_tokens')}"
+    )
+    assert select_response.selectedIds.get("personalDetails") == ["personalDetails"], (
+        "Step 21 failed: auto-select deterministic personalDetails sentinel"
+    )
+
+    # --- 4. Dense ~350-word multi-track JD: latency + top-25 skill cap -------
+    # Fixture: 40 distinct canonical skills (each named twice — occurrence
+    # signal) padded to >= 300 words of multi-track prose.
+    dense_skills = sorted(s for s in APPROVED_SKILLS if len(s) >= 4)[:40]
+    filler_sentence = (
+        "the team will work together on projects across five engineering tracks "
+        "with strong ownership and clear communication during daily standups "
+        "sprint planning reviews and delivery checkins with stakeholders "
+    )
+    raw_jd = " ".join(dense_skills + dense_skills) + " " + filler_sentence * 13
+    cleaned_jd = clean_text(raw_jd)
+    cleaned_resume = clean_text("python sql power bi tableau")
+    assert len(cleaned_jd.split()) >= 300, (
+        f"Step 21 fixture is not dense enough: {len(cleaned_jd.split())} words"
+    )
+    started = time.perf_counter()
+    gaps = analyze_keyword_gaps(cleaned_resume, cleaned_jd)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 10.0, (
+        f"Step 21 failed: dense-JD analysis took {elapsed:.2f}s (target < 10s)"
+    )
+    total_jd_skills = len(gaps["missing_skills"]) + len(gaps["matched_skills"])
+    assert step4.JD_SKILL_CAP == 25, "Step 21 failed: JD_SKILL_CAP != 25"
+    assert total_jd_skills <= step4.JD_SKILL_CAP, (
+        f"Step 21 failed: {total_jd_skills} JD skills exceed the cap of 25"
+    )
+    assert total_jd_skills >= 10, (
+        f"Step 21 fixture produced too few skills ({total_jd_skills}) — cap test inconclusive"
+    )
+    assert gaps["matched_keywords"] or gaps["missing_keywords"], (
+        "Step 21 failed: keyword lists came back empty on a dense JD"
+    )
+    print(
+        f"dense JD: {len(cleaned_jd.split())} words · analysis {elapsed:.2f}s (< 10s) · "
+        f"JD skills {total_jd_skills} <= cap {step4.JD_SKILL_CAP} · "
+        f"NIM timeout 25s/max_retries 0 · auto-select max_tokens {step8.AUTO_SELECT_MAX_TOKENS} OK"
+    )
+
+
+test_step21_dense_jd_latency_and_skill_cap()
+# ===========================================================================
+# Step 22 (Purification): ATOMIC FILE-LIKE saved resume units (POST create /
+# PUT overwrite-in-place / PATCH rename / DELETE — no duplicate FIFO clones,
+# strict 10-slot cap, legacy label/resumeData aliases preserved) AND the
+# adaptive Garud retry helper (3 attempts, progressive 20s -> 35s -> 45s
+# timeouts, 1s/2s backoff, fallback model on timeout/429/503/504, "[garud]"
+# attempt logs, structured error only on total failure). Fully offline —
+# fake motor DB + mocked Google verify + patched NIM seam (Step 16/18/20
+# patterns).
+# ===========================================================================
+def test_step22_atomic_resume_units_and_garud_retry():
+    import contextlib
+    import copy
+    import io
+    import os
+    import time
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import auth_routes
+    import auth_session
+    import step6_resumeGenerator as step6
+    import step8_quickcraftAutoSelect as step8
+    import vault_store
+    from auth_vault_schemas import QuickCraftAutoSelectRequest
+
+    print("\n===== STEP 22: ATOMIC RESUME UNITS + GARUD ADAPTIVE RETRY =====")
+
+    # --- Part A — atomic resume CRUD over HTTP (fake motor + mocked Google) ---
+    google_payload = {
+        "sub": "google-sub-resume-units", "email": "units@example.com",
+        "given_name": "Ada", "family_name": "Lovelace", "name": "Ada Lovelace", "picture": "",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        fake_doc_store[uid] = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        return MagicMock(modified_count=1)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+
+    client_units = TestClient(app)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login_res = client_units.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login_res.status_code == 200, f"Step 22 failed: login {login_res.status_code}"
+
+        vault_after_login = client_units.get("/api/vault").json()["vault"]
+        personal_before = copy.deepcopy(vault_after_login["personalDetails"])
+        assert vault_after_login["savedResumes"] == [], "Step 22 failed: savedResumes not empty at login"
+
+        # A1. POST create — fresh resumeId + full unit contract.
+        unit1_data = {
+            "firstname": "Ada", "lastname": "Lovelace",
+            "education": [{"organisation": "IIT", "degree": "B.Tech"}],
+            "experiences": [], "projects": [], "technicalskills": [],
+            "responsibilities": [], "achievementsandcertifications": [],
+        }
+        created1 = client_units.post("/api/vault/resumes", json={
+            "title": "Data Analyst CV", "data": unit1_data, "template": "modern",
+            "profileImage": "", "sectionOrder": ["education", "experiences"],
+        })
+        assert created1.status_code == 200, f"Step 22 failed: create {created1.status_code}: {created1.text}"
+        unit1 = created1.json()["resume"]
+        resume_id_1 = unit1["id"]
+        uuid.UUID(resume_id_1)  # raises on a non-UUID resumeId
+        assert unit1["title"] == "Data Analyst CV", "Step 22 failed: unit title"
+        assert unit1["createdAt"] and unit1["createdAt"] == unit1["updatedAt"], (
+            "Step 22 failed: createdAt/updatedAt at creation"
+        )
+        assert unit1["data"] == unit1_data, "Step 22 failed: isolated payload round-trip"
+        assert unit1["template"] == "modern" and unit1["sectionOrder"] == ["education", "experiences"], (
+            "Step 22 failed: template/sectionOrder"
+        )
+        assert len(created1.json()["savedResumes"]) == 1, "Step 22 failed: bucket after create"
+
+        # A2. GET /api/vault serves the unit + the LEGACY label/resumeData
+        # aliases (backward compatibility); STORAGE persists the strict unit
+        # shape (no duplicated payload keys in the document).
+        served = client_units.get("/api/vault").json()["vault"]["savedResumes"]
+        assert len(served) == 1, "Step 22 failed: GET bucket length"
+        assert served[0]["label"] == served[0]["title"] == "Data Analyst CV", (
+            "Step 22 failed: legacy label alias"
+        )
+        assert served[0]["resumeData"] == served[0]["data"] == unit1_data, (
+            "Step 22 failed: legacy resumeData alias"
+        )
+        stored_items = fake_doc_store[google_payload["sub"]]["savedResumes"]
+        assert "resumeData" not in stored_items[0] and "label" not in stored_items[0], (
+            "Step 22 failed: storage duplicates the payload under legacy alias keys"
+        )
+        assert stored_items[0]["data"] == unit1_data, "Step 22 failed: stored payload"
+
+        # A3. Second unit — an independent file.
+        created2 = client_units.post("/api/vault/resumes", json={
+            "title": "Backend CV", "data": {"firstname": "Grace"}, "template": "classic",
+        })
+        assert created2.status_code == 200, f"Step 22 failed: create2 {created2.status_code}"
+        resume_id_2 = created2.json()["resume"]["id"]
+        assert resume_id_2 != resume_id_1, "Step 22 failed: resumeIds must be unique"
+        assert len(client_units.get("/api/vault").json()["vault"]["savedResumes"]) == 2, (
+            "Step 22 failed: bucket after second create"
+        )
+
+        # A4. PUT overwrite IN PLACE — same resumeId, NO duplicate, position +
+        # createdAt + title preserved, payload/template replaced, updatedAt bumped.
+        before_put = client_units.get("/api/vault").json()["vault"]["savedResumes"]
+        pos_before = next(i for i, item in enumerate(before_put) if item["id"] == resume_id_1)
+        created_at_before = before_put[pos_before]["createdAt"]
+        updated_at_before = before_put[pos_before]["updatedAt"]
+        time.sleep(0.01)  # guarantee a distinct ISO microsecond stamp for the PUT
+        unit1_v2 = {"firstname": "Ada V2", "projects": [{"projecttitle": "RAG Assistant"}]}
+        put1 = client_units.put(f"/api/vault/resumes/{resume_id_1}", json={
+            "data": unit1_v2, "template": "minimal",
+        })
+        assert put1.status_code == 200, f"Step 22 failed: PUT {put1.status_code}: {put1.text}"
+        after_put = client_units.get("/api/vault").json()["vault"]["savedResumes"]
+        assert len(after_put) == 2, (
+            f"Step 22 failed: PUT duplicated the unit (bucket now {len(after_put)})"
+        )
+        pos_after = next(i for i, item in enumerate(after_put) if item["id"] == resume_id_1)
+        assert pos_after == pos_before, "Step 22 failed: PUT moved the unit out of place"
+        put_unit = put1.json()["resume"]
+        assert put_unit["id"] == resume_id_1 and put_unit["title"] == "Data Analyst CV", (
+            "Step 22 failed: PUT identity/title (title is PATCH-only)"
+        )
+        assert put_unit["data"] == unit1_v2 and put_unit["template"] == "minimal", (
+            "Step 22 failed: PUT payload/template overwrite"
+        )
+        assert put_unit["createdAt"] == created_at_before, "Step 22 failed: PUT touched createdAt"
+        assert put_unit["updatedAt"] > updated_at_before, "Step 22 failed: PUT did not bump updatedAt"
+        # Optional partial overrides: omitted fields PRESERVE their stored value.
+        put2 = client_units.put(f"/api/vault/resumes/{resume_id_1}", json={"data": {"firstname": "Ada V3"}})
+        assert put2.status_code == 200 and put2.json()["resume"]["template"] == "minimal", (
+            "Step 22 failed: omitted template override must preserve the stored value"
+        )
+        # 404 on unknown resumeId · 400 on empty data.
+        assert client_units.put("/api/vault/resumes/does-not-exist", json={"data": {"a": 1}}).status_code == 404, (
+            "Step 22 failed: PUT unknown id"
+        )
+        assert client_units.put(f"/api/vault/resumes/{resume_id_1}", json={"data": {}}).status_code == 400, (
+            "Step 22 failed: PUT empty data"
+        )
+        # A5. PATCH rename IN PLACE — title only; id/payload/timestamps stable.
+        before_rename = client_units.get("/api/vault").json()["vault"]["savedResumes"]
+        rename_target = next(item for item in before_rename if item["id"] == resume_id_1)
+        patch1 = client_units.patch(
+            f"/api/vault/resumes/{resume_id_1}", json={"title": "Renamed CV"}
+        )
+        assert patch1.status_code == 200, f"Step 22 failed: PATCH {patch1.status_code}: {patch1.text}"
+        after_rename = client_units.get("/api/vault").json()["vault"]["savedResumes"]
+        assert len(after_rename) == 2, "Step 22 failed: PATCH changed the bucket length"
+        renamed = patch1.json()["resume"]
+        assert renamed["title"] == "Renamed CV" and renamed["id"] == resume_id_1, (
+            "Step 22 failed: PATCH rename identity"
+        )
+        assert renamed["data"] == rename_target["data"], "Step 22 failed: PATCH touched the payload"
+        assert renamed["updatedAt"] == rename_target["updatedAt"], (
+            "Step 22 failed: PATCH (rename) must not bump updatedAt"
+        )
+        assert client_units.patch("/api/vault/resumes/does-not-exist", json={"title": "X"}).status_code == 404, (
+            "Step 22 failed: PATCH unknown id"
+        )
+        assert client_units.patch(f"/api/vault/resumes/{resume_id_1}", json={"title": "  "}).status_code == 400, (
+            "Step 22 failed: PATCH blank title"
+        )
+
+        # A6. DELETE — removes ONLY that resumeId; the other unit AND the
+        # Master Vault profile sections stay untouched.
+        del1 = client_units.delete(f"/api/vault/resumes/{resume_id_1}")
+        assert del1.status_code == 200, f"Step 22 failed: DELETE {del1.status_code}: {del1.text}"
+        del_body = del1.json()
+        assert del_body["deleted"] is True and del_body["deletedId"] == resume_id_1, (
+            "Step 22 failed: DELETE response"
+        )
+        assert len(del_body["savedResumes"]) == 1, "Step 22 failed: DELETE bucket length"
+        remaining = client_units.get("/api/vault").json()["vault"]
+        assert [item["id"] for item in remaining["savedResumes"]] == [resume_id_2], (
+            "Step 22 failed: DELETE removed the wrong unit"
+        )
+        assert remaining["personalDetails"] == personal_before, (
+            "Step 22 failed: DELETE touched the Master Vault profile sections"
+        )
+        assert client_units.delete("/api/vault/resumes/does-not-exist").status_code == 404, (
+            "Step 22 failed: DELETE unknown id"
+        )
+
+        # A7. Legacy FINAL v2 endpoint stays live on the same bucket — and the
+        # legacy item is served with label/resumeData like always.
+        legacy_post = client_units.post("/api/vault/artifacts/resume", json={
+            "label": "Legacy CV", "template": "classic", "resumeData": {"firstname": "Old"},
+        })
+        assert legacy_post.status_code == 200, f"Step 22 failed: legacy POST {legacy_post.status_code}"
+        assert len(legacy_post.json()["savedResumes"]) == 2, "Step 22 failed: legacy bucket length"
+        legacy_item = next(
+            item for item in client_units.get("/api/vault").json()["vault"]["savedResumes"]
+            if item["label"] == "Legacy CV"
+        )
+        assert legacy_item["resumeData"] == {"firstname": "Old"}, (
+            "Step 22 failed: legacy resumeData alias on the legacy endpoint item"
+        )
+
+        # A8. Clean 10-slot cap — the 11th atomic create is a 409 (never a
+        # silent FIFO eviction of an existing file).
+        for index in range(8):  # bucket currently holds 2 → fill to 10
+            fill = client_units.post(
+                "/api/vault/resumes",
+                json={"title": f"Filler {index}", "data": {"n": index}},
+            )
+            assert fill.status_code == 200, f"Step 22 failed: filler {index} {fill.status_code}"
+        assert len(client_units.get("/api/vault").json()["vault"]["savedResumes"]) == 10, (
+            "Step 22 failed: bucket did not reach the 10-slot cap"
+        )
+        overflow = client_units.post(
+            "/api/vault/resumes", json={"title": "One Too Many", "data": {"n": 99}}
+        )
+        assert overflow.status_code == 409, f"Step 22 failed: overflow status {overflow.status_code}"
+        assert "full" in overflow.json()["detail"].lower(), (
+            "Step 22 failed: overflow detail is not actionable"
+        )
+        assert len(client_units.get("/api/vault").json()["vault"]["savedResumes"]) == 10, (
+            "Step 22 failed: the rejected create still evicted a file"
+        )
+    print(
+        "Atomic resume units: POST create (resumeId + unit contract) · PUT overwrite IN PLACE "
+        "(no duplicate, position/createdAt preserved) · PATCH rename · DELETE (profile + other units intact) · "
+        "10-slot cap 409 · legacy label/resumeData aliases + legacy endpoint intact"
+    )
+    # --- Part B — adaptive Garud retry (progressive timeouts + backoff) --------
+    # Duck-typed fake upstream errors (the helper detects timeouts by type name /
+    # message and retryable statuses via .status_code — the same seam the real
+    # openai SDK exceptions present to the wrapper).
+    class FakeNimTimeoutError(Exception):
+        """Type name contains 'Timeout' -> retryable, per _is_retryable_garud_error."""
+
+    class FakeNimStatusError(Exception):
+        def __init__(self, status_code):
+            super().__init__(f"upstream status {status_code}")
+            self.status_code = status_code
+
+    assert step6.GARUD_RETRY_TIMEOUTS == (20.0, 35.0, 45.0), (
+        "Step 22 failed: progressive timeout schedule"
+    )
+    assert step6.GARUD_RETRY_BACKOFFS == (0.8, 1.6), (
+        "Step 22 failed: jittered backoff bases"
+    )
+    assert step6.GARUD_RETRYABLE_STATUSES == frozenset({429, 502, 503, 504}), (
+        "Step 22 failed: retryable statuses (502 must be included)"
+    )
+
+    def _ok_completion(summary='{"selectedIds": {}, "matchSummary": "ok"}'):
+        choice = MagicMock()
+        choice.message.content = summary
+        completion = MagicMock()
+        completion.choices = [choice]
+        return completion
+
+    retry_messages = [{"role": "user", "content": "dense multi-track JD"}]
+    model_env = {
+        "NVIDIA_RESUME_MODEL": "qwen-test",
+        "NVIDIA_FALLBACK_MODEL": "gemma-test",
+        # Deterministic cascade: no secondary providers configured.
+        "OPENROUTER_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "GEMINI_API_KEY": "",
+    }
+
+    # B1. Two retryable failures (timeout, then 429) -> 3rd attempt succeeds on
+    # the fallback model with the full progressive timeout schedule + backoff.
+    fake_client_b1 = MagicMock()
+    fake_client_b1.chat.completions.create = MagicMock(
+        side_effect=[FakeNimTimeoutError("slow"), FakeNimStatusError(429), _ok_completion()]
+    )
+    log_buffer = io.StringIO()
+    with patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep") as mock_sleep_b1, \
+         contextlib.redirect_stdout(log_buffer):
+        result_b1 = step6._garud_chat_completion(
+            fake_client_b1, retry_messages, max_tokens=900
+        )
+    calls_b1 = fake_client_b1.chat.completions.create.call_args_list
+    assert len(calls_b1) == 3, f"Step 22 failed: B1 attempt count {len(calls_b1)}"
+    assert [c.kwargs["timeout"] for c in calls_b1] == [20.0, 35.0, 45.0], (
+        "Step 22 failed: B1 progressive timeouts"
+    )
+    assert [c.kwargs["model"] for c in calls_b1] == [
+        "qwen-test", "gemma-test", "gemma-test",
+    ], "Step 22 failed: B1 primary -> fallback model switch"
+    assert all(c.kwargs["max_tokens"] == 900 for c in calls_b1), (
+        "Step 22 failed: B1 max_tokens passthrough"
+    )
+    sleep_values_b1 = [c.args[0] for c in mock_sleep_b1.call_args_list]
+    assert len(sleep_values_b1) == 2, "Step 22 failed: B1 backoff count"
+    assert 0.8 * 0.85 - 1e-9 <= sleep_values_b1[0] <= 0.8 * 1.15 + 1e-9, (
+        f"Step 22 failed: B1 jittered 0.8s backoff {sleep_values_b1[0]}"
+    )
+    assert 1.6 * 0.85 - 1e-9 <= sleep_values_b1[1] <= 1.6 * 1.15 + 1e-9, (
+        f"Step 22 failed: B1 jittered 1.6s backoff {sleep_values_b1[1]}"
+    )
+    logs_b1 = log_buffer.getvalue()
+    assert "[garud] attempt 1/3 timed out after 20s" in logs_b1 and "retrying" in logs_b1, (
+        f"Step 22 failed: B1 attempt logs: {logs_b1!r}"
+    )
+    assert "attempt 2/3" in logs_b1 and "attempt 3/3 succeeded" in logs_b1, (
+        f"Step 22 failed: B1 later attempt logs: {logs_b1!r}"
+    )
+    # B2. Every attempt fails -> structured, actionable error ONLY after all 3.
+    fake_client_b2 = MagicMock()
+    fake_client_b2.chat.completions.create = MagicMock(side_effect=FakeNimTimeoutError("down"))
+    with patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep") as mock_sleep_b2, \
+         contextlib.redirect_stdout(io.StringIO()):
+        try:
+            step6._garud_chat_completion(fake_client_b2, retry_messages)
+            raise AssertionError("Step 22 failed: B2 total failure did not raise")
+        except step6.GarudGatewayOverloadedError as exc:
+            assert isinstance(exc, step6.ResumeGeneratorUpstreamError), (
+                "Step 22 failed: B2 overloaded error must subclass the upstream error"
+            )
+            message = str(exc)
+            assert "3 attempts" in message and "attempt 3/3" in message, (
+                f"Step 22 failed: B2 structured message: {message!r}"
+            )
+            assert "20s" in message and "35s" in message and "45s" in message, (
+                f"Step 22 failed: B2 schedule in message: {message!r}"
+            )
+            assert "retry" in message.lower(), f"Step 22 failed: B2 retry guidance: {message!r}"
+    assert fake_client_b2.chat.completions.create.call_count == 3, (
+        "Step 22 failed: B2 attempt count"
+    )
+    assert mock_sleep_b2.call_count == 2, "Step 22 failed: B2 backoff count"
+
+    # B3. Non-retryable error (HTTP 400) -> FAILS FAST (1 attempt, no backoff).
+    fake_client_b3 = MagicMock()
+    fake_client_b3.chat.completions.create = MagicMock(side_effect=FakeNimStatusError(400))
+    with patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep") as mock_sleep_b3, \
+         contextlib.redirect_stdout(io.StringIO()):
+        try:
+            step6._garud_chat_completion(fake_client_b3, retry_messages)
+            raise AssertionError("Step 22 failed: B3 did not raise")
+        except step6.ResumeGeneratorUpstreamError:
+            pass
+    assert fake_client_b3.chat.completions.create.call_count == 1, (
+        "Step 22 failed: B3 must fail fast on a non-retryable status"
+    )
+    assert mock_sleep_b3.call_count == 0, "Step 22 failed: B3 slept on a non-retryable error"
+
+    # B4. End-to-end through the QuickCraft auto-select entry point: the first
+    # attempt times out, the fallback-model retry succeeds, the deterministic
+    # pruning contract still holds.
+    retry_vault = {
+        "personalDetails": {"firstname": "Ada", "lastname": "L", "currRole": "Analyst"},
+        "education": [{"vault_id": "edu-1", "organisation": "IIT", "degree": "B.Tech"}],
+        "experiences": [], "projects": [], "technicalSkills": [],
+        "responsibilities": [], "achievements": [],
+    }
+    fake_client_b4 = MagicMock()
+    fake_client_b4.chat.completions.create = MagicMock(
+        side_effect=[FakeNimTimeoutError("slow network"), _ok_completion()]
+    )
+    with patch.object(step8, "_create_nim_client", return_value=fake_client_b4), \
+         patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()):
+        select_response = step8.generate_quickcraft_auto_select(
+            QuickCraftAutoSelectRequest(
+                jobDescription="Data analyst role with Python, SQL and Power BI.",
+                currentCanvasIds=[],
+            ),
+            retry_vault,
+        )
+    calls_b4 = fake_client_b4.chat.completions.create.call_args_list
+    assert len(calls_b4) == 2 and [c.kwargs["timeout"] for c in calls_b4] == [20.0, 35.0], (
+        "Step 22 failed: B4 auto-select retry schedule"
+    )
+    assert select_response.selectedIds.get("personalDetails") == ["personalDetails"], (
+        "Step 22 failed: B4 deterministic sentinel after retry"
+    )
+
+    print(
+        "Garud adaptive retry: 3 attempts · 20s->35s->45s progressive timeouts · "
+        "jittered 0.8s/1.6s backoff · fallback model on timeout/429/502 · "
+        "fail-fast on 400 · structured overloaded error on total failure · "
+        '"[garud] attempt N/3" logs OK'
+    )
+
+
+test_step22_atomic_resume_units_and_garud_retry()
+def test_step23_provider_cascade_and_local_fallback():
+    # Purification — multi-provider cascade (502 failover + empty-response
+    # guard + OpenRouter/Groq/Gemini chain), JD payload compaction, the
+    # one-shot stricter-JSON retry and the deterministic local fallback that
+    # keeps QuickCraft alive when EVERY AI gateway is down.
+    import contextlib
+    import io
+    import os
+    from unittest.mock import patch
+
+    # pipeline.* instances — the SAME module objects the app's routes call
+    # (bare-module patches never reach the HTTP seam; see Step 13's note).
+    import pipeline.step6_resumeGenerator as pipeline_step6
+    import pipeline.step8_quickcraftAutoSelect as step8
+    from auth_vault_schemas import QuickCraftAutoSelectResponse
+    from garud_local_fallback import (
+        LOCAL_FALLBACK_REASON,
+        local_jd_skill_extraction,
+        local_quickcraft_auto_select,
+    )
+
+    print("\n===== STEP 23: PROVIDER CASCADE + LOCAL FALLBACK =====")
+
+    class FakeNimStatusError(Exception):
+        """Duck-typed upstream status error (same seam as Step 22)."""
+
+        def __init__(self, status_code):
+            super().__init__(f"upstream status {status_code}")
+            self.status_code = status_code
+
+    def _completion(content='{"selectedIds": {}, "matchSummary": "ok"}'):
+        choice = MagicMock()
+        choice.message.content = content
+        completion = MagicMock()
+        completion.choices = [choice]
+        return completion
+
+    def _empty_completion():
+        completion = MagicMock()
+        completion.choices = []
+        return completion
+
+    cascade_env = {
+        "NVIDIA_RESUME_MODEL": "qwen-test",
+        "NVIDIA_FALLBACK_MODEL": "gemma-test",
+        # Deterministic cascade: no secondary providers configured.
+        "OPENROUTER_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "GEMINI_API_KEY": "",
+    }
+    messages = [{"role": "user", "content": "dense multi-track JD"}]
+
+    # --- C1. 502 is retryable; primary 502 -> automatic failover succeeds ----
+    assert step6.GARUD_RETRYABLE_STATUSES == frozenset({429, 502, 503, 504}), (
+        "Step 23 failed: 502 Bad Gateway must be a retryable status"
+    )
+    assert step6.GARUD_RETRY_BACKOFFS == (0.8, 1.6), (
+        "Step 23 failed: jittered backoff bases"
+    )
+    fake_502 = MagicMock()
+    fake_502.chat.completions.create = MagicMock(
+        side_effect=[FakeNimStatusError(502), _completion('{"ok": 1}')]
+    )
+    with patch.dict(os.environ, cascade_env, clear=False), \
+         patch("time.sleep") as mock_sleep_c1, \
+         contextlib.redirect_stdout(io.StringIO()) as log_c1:
+        step6._garud_chat_completion(fake_502, messages)
+    calls_c1 = fake_502.chat.completions.create.call_args_list
+    assert [c.kwargs["model"] for c in calls_c1] == ["qwen-test", "gemma-test"], (
+        "Step 23 failed: C1 502 failover must switch to the secondary model"
+    )
+    assert mock_sleep_c1.call_count == 1, "Step 23 failed: C1 backoff count"
+    assert 0.8 * 0.85 - 1e-9 <= mock_sleep_c1.call_args.args[0] <= 0.8 * 1.15 + 1e-9, (
+        f"Step 23 failed: C1 jittered 0.8s backoff {mock_sleep_c1.call_args.args[0]}"
+    )
+    assert "retrying" in log_c1.getvalue().lower(), "Step 23 failed: C1 retry log"
+
+    # --- C2. Empty content (missing choices) -> guard moves to next model ----
+    fake_empty = MagicMock()
+    fake_empty.chat.completions.create = MagicMock(
+        side_effect=[_empty_completion(), _completion('{"ok": 2}')]
+    )
+    with patch.dict(os.environ, cascade_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()) as log_c2:
+        step6._garud_chat_completion(fake_empty, messages)
+    calls_c2 = fake_empty.chat.completions.create.call_args_list
+    assert [c.kwargs["model"] for c in calls_c2] == ["qwen-test", "gemma-test"], (
+        "Step 23 failed: C2 empty-response guard model switch"
+    )
+    assert "empty response" in log_c2.getvalue().lower(), (
+        f"Step 23 failed: C2 empty-response log: {log_c2.getvalue()!r}"
+    )
+
+    # --- C3. Multi-PROVIDER cascade: NVIDIA dead -> OpenRouter model succeeds -
+    provider_env = dict(
+        cascade_env, OPENROUTER_API_KEY="sk-or-test", OPENROUTER_MODEL="or-test-model"
+    )
+    or_client = MagicMock()
+    or_client.chat.completions.create = MagicMock(return_value=_completion('{"ok": 3}'))
+    primary_client = MagicMock()
+    primary_client.chat.completions.create = MagicMock(
+        side_effect=[FakeNimStatusError(502), FakeNimStatusError(503)]
+    )
+    with patch.dict(os.environ, provider_env, clear=False), \
+         patch("time.sleep"), \
+         patch.object(step6, "OpenAI", side_effect=lambda **kwargs: or_client), \
+         contextlib.redirect_stdout(io.StringIO()):
+        chain_c3 = step6._garud_chain_for(primary_client)
+        step6._garud_chat_completion(primary_client, messages, chain=chain_c3)
+    assert [model for _client, model in chain_c3] == [
+        "qwen-test", "gemma-test", "or-test-model",
+    ], f"Step 23 failed: C3 chain order {[m for _c, m in chain_c3]}"
+    assert chain_c3[2][0] is or_client, "Step 23 failed: C3 provider client wiring"
+    assert or_client.chat.completions.create.call_count == 1, (
+        "Step 23 failed: C3 attempt 3 must reach the OpenRouter endpoint"
+    )
+    assert [
+        c.kwargs["model"] for c in primary_client.chat.completions.create.call_args_list
+    ] == ["qwen-test", "gemma-test"], (
+        "Step 23 failed: C3 cascade order on the primary client"
+    )
+
+    # --- C4. JD payload compaction: normalization + 5,000-char clean ceiling --
+    assert step6.JD_PROMPT_MAX_CHARS == 5000, "Step 23 failed: JD ceiling band"
+    assert step6._compact_jd_text("  short\n\n  JD  ") == "short JD", (
+        "Step 23 failed: C4 whitespace normalization"
+    )
+    dense = "We are hiring a data analyst. " * 400  # ~12.4k chars
+    messy = "  " + dense.replace(". ", ".\n\n   ") + "\n\n\n"
+    compacted = step6._compact_jd_text(messy)
+    assert len(compacted) <= 5000, f"Step 23 failed: C4 ceiling {len(compacted)}"
+    assert "\n" not in compacted and "  " not in compacted, (
+        "Step 23 failed: C4 normalization left whitespace runs"
+    )
+    assert compacted.endswith(".") and compacted == compacted.rstrip(), (
+        "Step 23 failed: C4 clean sentence-boundary cut"
+    )
+
+    # --- C5. Stricter-JSON retry: fence/prose garbage -> reminder -> valid ----
+    fake_json = MagicMock()
+    fake_json.chat.completions.create = MagicMock(
+        side_effect=[
+            _completion("```json\nnot json at all\n```"),
+            _completion('{"recovered": true}'),
+        ]
+    )
+    with patch.dict(os.environ, cascade_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()) as log_c5:
+        parsed_c5 = step6._garud_json_completion(fake_json, messages, max_tokens=900)
+    assert parsed_c5 == {"recovered": True}, "Step 23 failed: C5 recovery payload"
+    calls_c5 = fake_json.chat.completions.create.call_args_list
+    assert len(calls_c5) == 2, "Step 23 failed: C5 retry count"
+    retry_messages = calls_c5[1].kwargs["messages"]
+    assert (
+        retry_messages[-1]["role"] == "user"
+        and retry_messages[-1]["content"] == step6.GARUD_JSON_STRICT_REMINDER
+    ), "Step 23 failed: C5 stricter JSON reminder message"
+    assert retry_messages[-2]["role"] == "assistant", (
+        "Step 23 failed: C5 assistant turn"
+    )
+    assert "stricter" in log_c5.getvalue().lower(), "Step 23 failed: C5 log"
+    # Both attempts unparseable -> plain 502-class error (NOT gateway-class).
+    fake_bad = MagicMock()
+    fake_bad.chat.completions.create = MagicMock(
+        return_value=_completion("still not json")
+    )
+    with patch.dict(os.environ, cascade_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()):
+        try:
+            step6._garud_json_completion(fake_bad, messages)
+            raise AssertionError("Step 23 failed: C5b double-bad-json did not raise")
+        except step6.GarudGatewayOverloadedError:
+            raise AssertionError(
+                "Step 23 failed: C5b parse failure must stay 502-class"
+            )
+        except step6.ResumeGeneratorUpstreamError:
+            pass
+
+    # --- C6. All gateways 502 -> QuickCraft auto-select degrades to the
+    #        deterministic LOCAL matcher: 200 OK + fallbackUsed flags. --------
+    cascade_vault = {
+        "personalDetails": {"firstname": "Ada", "lastname": "L", "currRole": "Analyst",
+                            "email": "ada@example.com"},
+        "education": [{"vault_id": "edu-1", "organisation": "IIT", "degree": "B.Tech CSE"}],
+        "experiences": [
+            {"vault_id": "exp-1", "jobtitle": "Data Analyst Intern", "employer": "Acme",
+             "jobdescription": "Built dashboards with – Power BI and – SQL"},
+            {"vault_id": "exp-2", "jobtitle": "Barista", "employer": "Cafe",
+             "jobdescription": "Made coffee"},
+        ],
+        "projects": [
+            {"vault_id": "proj-1", "projecttitle": "Analytics Hub",
+             "projectdescription": "React + Node.js app",
+             "skillstack": ["React", "Node.js", "MongoDB"]},
+            {"vault_id": "proj-2", "projecttitle": "Poem Site",
+             "projectdescription": "HTML poems", "skillstack": ["HTML"]},
+        ],
+        "technicalSkills": [{"vault_id": "skill-1", "category": "Languages",
+                             "skillList": ["Python", "SQL"]}],
+        "responsibilities": [{"vault_id": "resp-1", "position": "Tech Lead",
+                              "organisation": "Club"}],
+        "achievements": [{"vault_id": "ach-1", "achtitle": "Winner",
+                          "achdesc": "Hackathon"}],
+    }
+    cascade_jd = (
+        "Hiring a React developer who knows Node.js, MongoDB, REST APIs, Python and SQL. "
+        "Data dashboards and analytics experience required."
+    )
+    dead_client = MagicMock()
+    dead_client.chat.completions.create = MagicMock(
+        side_effect=[FakeNimStatusError(502)] * 3
+    )
+    http = TestClient(app)
+    with patch.object(step8, "_create_nim_client", return_value=dead_client), \
+         patch.dict(os.environ, cascade_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()) as log_c6:
+        resp_c6 = http.post(
+            "/api/vault/quickcraft/auto-select",
+            json={"jobDescription": cascade_jd, "vault": cascade_vault},
+        )
+    assert resp_c6.status_code == 200, (
+        f"Step 23 failed: C6 status {resp_c6.status_code}: {resp_c6.text}"
+    )
+    body_c6 = resp_c6.json()
+    assert body_c6["fallbackUsed"] is True, "Step 23 failed: C6 fallbackUsed flag"
+    assert body_c6["fallbackReason"] == LOCAL_FALLBACK_REASON, (
+        f"Step 23 failed: C6 fallbackReason {body_c6['fallbackReason']!r}"
+    )
+    assert set(body_c6.keys()) == {
+        "selectedIds", "matchSummary", "warnings", "fallbackUsed", "fallbackReason",
+    }, "Step 23 failed: C6 response contract keys"
+    sel_c6 = body_c6["selectedIds"]
+    universe = {"personalDetails", "edu-1", "exp-1", "exp-2", "proj-1", "proj-2",
+                "skill-1", "resp-1", "ach-1"}
+    assert {i for ids in sel_c6.values() for i in ids} <= universe, (
+        "Step 23 failed: C6 non-vault id returned"
+    )
+    assert sel_c6["personalDetails"] == ["personalDetails"], "Step 23 failed: C6 sentinel"
+    assert sel_c6["projects"][0] == "proj-1", (
+        f"Step 23 failed: C6 JD-matching project ranking {sel_c6['projects']}"
+    )
+    assert sel_c6["experiences"] == ["exp-1"], (
+        f"Step 23 failed: C6 experience ranking {sel_c6['experiences']}"
+    )
+    assert sel_c6["technicalSkills"] == ["skill-1"], (
+        "Step 23 failed: C6 skill-category ranking"
+    )
+    assert (
+        sel_c6["education"] == ["edu-1"]
+        and sel_c6["responsibilities"] == ["resp-1"]
+        and sel_c6["achievements"] == ["ach-1"]
+    ), "Step 23 failed: C6 min-1 backfills"
+    assert body_c6["matchSummary"].startswith("Fast local matcher"), (
+        f"Step 23 failed: C6 summary {body_c6['matchSummary']!r}"
+    )
+    assert any("local matcher" in w.lower() for w in body_c6["warnings"]), (
+        "Step 23 failed: C6 fallback warning missing"
+    )
+    assert dead_client.chat.completions.create.call_count == 3, (
+        "Step 23 failed: C6 cascade attempt count"
+    )
+    assert "local matcher engaged" in log_c6.getvalue().lower(), "Step 23 failed: C6 log"
+
+    # --- C7. Generative exhaustion -> clean 503 (never a raw 502/HTML) -------
+    dead_draft_client = MagicMock()
+    dead_draft_client.chat.completions.create = MagicMock(
+        side_effect=[FakeNimStatusError(502)] * 3
+    )
+    with patch.object(pipeline_step6, "_create_nim_client", return_value=dead_draft_client), \
+         patch.dict(os.environ, cascade_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()):
+        draft_resp = http.post(
+            "/generate-resume-draft",
+            json={
+                "resume_text": "Ada Lovelace. Data analyst. Python, SQL. Built dashboards.",
+                "job_description": "Data analyst role. Python, SQL, Power BI.",
+            },
+        )
+    assert draft_resp.status_code == 503, f"Step 23 failed: C7 status {draft_resp.status_code}"
+    detail_c7 = draft_resp.json().get("detail", "")
+    assert detail_c7.startswith("AI gateway temporarily overloaded on this network."), (
+        f"Step 23 failed: C7 friendly 503 detail: {detail_c7!r}"
+    )
+    lowered_c7 = detail_c7.lower()
+    assert "<html" not in lowered_c7 and "<!doctype" not in lowered_c7 and "<body" not in lowered_c7, (
+        "Step 23 failed: C7 raw HTML leaked into the 503 detail"
+    )
+
+    # --- C8. Local matcher unit: determinism + canonical skill ranking -------
+    assert LOCAL_FALLBACK_REASON == "AI gateway busy — used fast local matcher"
+    jd_skills_c8 = local_jd_skill_extraction(
+        "Needs Python, SQL, Power BI and scikit-learn experience."
+    )
+    assert {"Python", "SQL", "Power BI"} <= set(jd_skills_c8), (
+        f"Step 23 failed: C8 JD skill extraction {jd_skills_c8}"
+    )
+    labels_c8 = step8._vault_entry_labels(cascade_vault)
+    placed_c8 = {section: [] for section in labels_c8}
+    sel_a, summary_a, _warn_a = local_quickcraft_auto_select(
+        cascade_jd, cascade_vault, labels_c8, placed_c8, step8.QUICKCRAFT_SECTION_CAPS
+    )
+    sel_b, summary_b, _warn_b = local_quickcraft_auto_select(
+        cascade_jd, cascade_vault, labels_c8, placed_c8, step8.QUICKCRAFT_SECTION_CAPS
+    )
+    assert sel_a == sel_b and summary_a == summary_b, "Step 23 failed: C8 determinism"
+    assert sel_a["projects"][0] == "proj-1" and sel_a["experiences"] == ["exp-1"], (
+        f"Step 23 failed: C8 ranking {sel_a}"
+    )
+    assert summary_a.startswith("Fast local matcher"), "Step 23 failed: C8 summary"
+
+    # --- C9. Schema round-trip: fallback flags default False/"" --------------
+    dumped_c9 = QuickCraftAutoSelectResponse(selectedIds={"a": ["b"]}).model_dump()
+    assert dumped_c9["fallbackUsed"] is False and dumped_c9["fallbackReason"] == "", (
+        "Step 23 failed: C9 healthy-path defaults"
+    )
+    assert set(dumped_c9.keys()) == {
+        "selectedIds", "matchSummary", "warnings", "fallbackUsed", "fallbackReason",
+    }, "Step 23 failed: C9 model keys"
+
+    print(
+        "Provider cascade: 502/503 failover · empty-content guard · "
+        "OpenRouter/Groq/Gemini chain · jittered 0.8s/1.6s backoff · "
+        "JD compaction <=5000 · stricter-JSON retry OK"
+    )
+    print(
+        "Local fallback: all-gateways-502 -> 200 fallbackUsed=true (valid vault items) · "
+        "generative exhaustion -> clean 503 · deterministic local ranking OK"
+    )
+
+
+test_step23_provider_cascade_and_local_fallback()
