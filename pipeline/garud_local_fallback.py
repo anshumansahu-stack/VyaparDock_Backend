@@ -24,13 +24,17 @@ fast local mode" info toast and renders the items normally. Only existing
 vault ids are ever returned (caps + 1-entry minimums honored) — zero
 hallucination by construction.
 
+Phase 2 extension: the SAME zero dead-end contract now covers EVERY generative
+Garud endpoint — ``local_entry_refine`` (refine-entry: the entry's OWN text,
+bullet-normalized, zero new facts) and ``local_project_ingest`` (README/notes
+ingestion: verbatim source bullet lines / metric-rich sentences) join the
+QuickCraft auto-select matcher above. Only ``/generate-resume-draft`` still
+maps total gateway exhaustion to a clean 503 (a full CV draft cannot be
+faithfully synthesized from raw resume text without hallucinating).
+
 Scope note: Karman-o-meter SCORING (step3/step4) and JD keyword-gap extraction
 are already deterministic local NLP with NO LLM seam — they are immune to
-gateway failures by design. This module closes the last AI-dependent dead end
-(JD -> Vault selection). Purely generative actions (draft generation, README
-ingest, entry refinement) cannot be synthesized locally — their routes map
-total gateway exhaustion to a clean 503 ("AI gateway temporarily overloaded
-on this network. Please retry in a few seconds.") instead of a raw 502.
+gateway failures by design (nothing to fall back TO).
 """
 
 from __future__ import annotations
@@ -44,14 +48,30 @@ if __package__:
         extract_canonical_skills_from_text,
         extract_entry_skill_bag,
     )
+    from .step6_resumeGenerator import _format_bullets
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
     from sandhaan_engine import (
         extract_canonical_skills_from_text,
         extract_entry_skill_bag,
     )
+    from step6_resumeGenerator import _format_bullets
 
 # Exact reason string flagged on every locally-matched response (task contract).
 LOCAL_FALLBACK_REASON = "AI gateway busy — used fast local matcher"
+
+# --- Phase 2 local-synthesis contract constants (ingest bullets) --------------
+# Mirrors step7's BULLET_MAX / BULLET_MAX_CHARS — the caller re-runs
+# step7._clean_bullets over the candidates anyway (dash stripping, clamping and
+# the 2-4 contract warning are shared, never re-invented).
+_LOCAL_INGEST_BULLET_MAX = 4
+_LOCAL_INGEST_BULLET_MAX_CHARS = 300
+# Leading bullet glyphs (vault/builder convention is "– "; READMEs arrive with
+# "-", "–", "—", "*" or "•") and markdown heading markers.
+_LOCAL_BULLET_LINE_RE = re.compile(r"^\s*[-–—*•]\s*")
+_LOCAL_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_LOCAL_HAS_DIGIT_RE = re.compile(r"\d")
+# A candidate shorter than this is noise (a stray "-" line, a table fragment).
+_LOCAL_MIN_BULLET_CHARS = 12
 
 # Canonical-skill overlap is the strongest relevance signal — weight it above
 # a plain shared token.
@@ -271,3 +291,98 @@ def local_quickcraft_auto_select(
         "zero hallucination).",
     )
     return selected, summary[:500], warnings
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — deterministic local fallbacks for the remaining GENERATIVE Garud
+# endpoints (POST /api/resume/refine-entry + POST /api/vault/projects/ingest).
+# Same zero dead-end contract as the auto-select matcher: when EVERY upstream
+# gateway fails after the full provider cascade (502/503/504/429, timeouts,
+# empty responses), the endpoint degrades to pure-Python synthesis over the
+# USER'S OWN material — 200 OK + ``fallbackUsed: true``, never a dead end.
+# Zero hallucination BY CONSTRUCTION: nothing is ever invented — the user's
+# own text is only reformatted / re-extracted.
+# ---------------------------------------------------------------------------
+
+
+def local_entry_refine(
+    entry: Dict[str, Any], text_field: str, max_len: int
+) -> Dict[str, Any]:
+    """Deterministic local replacement for ONE entry refinement.
+
+    Refinement is a REWRITE of the user's own description, so the local
+    fallback keeps the entry byte-faithful: EVERY key passes through unchanged
+    and the description field is only bullet-NORMALIZED via the shared step6
+    ``_format_bullets`` (vault "– " separators + length clamp) — idempotent on
+    already-normalized text, zero new facts, zero formatting loss.
+    """
+    refined = dict(entry if isinstance(entry, dict) else {})
+    existing = str(refined.get(text_field) or "")
+    if existing.strip():
+        refined[text_field] = _format_bullets(existing, max_len)
+    return refined
+
+
+def local_project_ingest(
+    source_text: Any, max_bullets: int = _LOCAL_INGEST_BULLET_MAX
+) -> Tuple[List[str], List[str]]:
+    """Deterministic local replacement for README/notes ingestion.
+
+    Returns ``(bullets, warnings)`` — VERBATIM material from the user's own
+    source, in three passes:
+
+      1. existing bullet lines (leading ``-``/``–``/``—``/``*``/``•`` stripped,
+         markdown headings skipped) — the README already IS a bullet list;
+      2. metric-rich sentences (digits present) — quantified impact first;
+      3. leading prose sentences — honors the 2-bullet contract minimum.
+
+    Every candidate is clamped to ``_LOCAL_INGEST_BULLET_MAX_CHARS`` and the
+    list to ``max_bullets`` (the caller re-runs step7 ``_clean_bullets`` /
+    ``_verify_bullets_against_source`` over the result, so the dash/clamp/
+    metric guardrails stay byte-identical to the AI path). Skills are NOT
+    synthesized here — the caller re-runs step7 ``_extract_verified_skills``
+    with EMPTY AI candidates, whose deterministic canonical dictionary scan is
+    already the exact source-grounded skill pass (zero hallucination).
+    """
+    text = str(source_text or "")
+    warnings: List[str] = []
+    bullets: List[str] = []
+
+    def _append(candidate: str) -> None:
+        cleaned = _LOCAL_BULLET_LINE_RE.sub("", str(candidate or "")).strip()
+        cleaned = cleaned.lstrip("#").strip()  # markdown heading fragments
+        if len(cleaned) < _LOCAL_MIN_BULLET_CHARS:
+            return
+        if len(cleaned) > _LOCAL_INGEST_BULLET_MAX_CHARS:
+            cleaned = cleaned[:_LOCAL_INGEST_BULLET_MAX_CHARS].rstrip()
+        if cleaned not in bullets:
+            bullets.append(cleaned)
+
+    lines = [line.strip() for line in text.splitlines()]
+    # Pass 1 — verbatim bullet lines.
+    for line in lines:
+        if len(bullets) >= max_bullets:
+            break
+        if _LOCAL_BULLET_LINE_RE.match(line):
+            _append(line)
+    sentences = _LOCAL_SENTENCE_SPLIT_RE.split(text)
+    # Pass 2 — metric-rich sentences (quantified impact first).
+    if len(bullets) < 2:
+        for sentence in sentences:
+            if len(bullets) >= max_bullets:
+                break
+            if _LOCAL_HAS_DIGIT_RE.search(sentence):
+                _append(sentence)
+    # Pass 3 — leading prose sentences to honor the 2-bullet minimum.
+    if len(bullets) < 2:
+        for sentence in sentences:
+            if len(bullets) >= max_bullets:
+                break
+            _append(sentence)
+
+    if not bullets:
+        warnings.append(
+            "Local fallback: the source material carried no extractable lines — "
+            "add the project bullets manually."
+        )
+    return bullets[:max_bullets], warnings

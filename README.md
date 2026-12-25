@@ -52,8 +52,10 @@ VyaparDock_Backend/
     │                           #   sanitizer family (canonicalTags.json casing)
     ├── step7_projectIngest.py  # Garud README/proof project ingestion
     ├── step8_quickcraftAutoSelect.py  # Garud JD auto-select for QuickCraft
-    ├── garud_local_fallback.py       # Deterministic local matcher — zero
-    │                                 #   dead-end fallback when every AI gateway fails
+    ├── garud_local_fallback.py       # Deterministic local matchers/synths — zero
+    │                                 #   dead-end fallbacks when every AI gateway
+    │                                 #   fails (QuickCraft auto-select + Phase 2
+    │                                 #   refine-entry & project-ingest synthesis)
     ├── step9_entryRefiner.py   # Per-entry granular refinement
     ├── sandhaan_engine.py      # Phase 3A/3B engine: skillBags extractor, master skill
     │                           #   library, role-alias query expansion, Jooble connector
@@ -61,7 +63,7 @@ VyaparDock_Backend/
     │                           #   Indian jobs, on-demand lazy TTL job_search_cache
     │                           #   (SANDHAAN_CACHE_TTL_SECONDS, 900–3600s clamp),
     │                           #   spam/dedupe pruner, Karman job scorer, search pipeline
-    ├── test.py                 # Sequential Steps 1–24 test suite (run in vyapardock_env)
+    ├── test.py                 # Sequential Steps 1–25 test suite (run in vyapardock_env)
     ├── skillWords/
     │   ├── canonicalTags.json  # Canonical lowercase-key → industry-casing dictionary
     │   ├── taxonomy.json       # Skill taxonomy
@@ -78,7 +80,7 @@ VyaparDock_Backend/
 .\vyapardock_env\Scripts\Activate.ps1   # or activate however you prefer
 uvicorn main:app --reload                # http://localhost:8000/docs
 
-# tests (Steps 1–24, fully offline — fake motor DB + mocked NIM/Google seams)
+# tests (Steps 1–25, fully offline — fake motor DB + mocked NIM/Google seams)
 .\vyapardock_env\Scripts\python.exe pipeline\test.py
 .\vyapardock_env\Scripts\python.exe test_api.py
 ```
@@ -123,7 +125,7 @@ uvicorn main:app --reload                # http://localhost:8000/docs
 - `POST /api/auth/google` · `GET /api/auth/me` · `POST /api/auth/logout`
 - `GET/PUT /api/vault` — Master Profile Vault (PUT auto-extracts hidden `skillBags`; GET adds the read-only `profileSkills`. Phase 1: the 14-key `personalDetails` schema adds the optional `organisationalEmail`; Projects/POR `startDate`/`endDate` are stored in strict ISO `YYYY-MM-DD`; `PUT` enforces the mandatory POR date contract — a blank/malformed date on a content-carrying entry answers **422** with field-path errors)
 - `POST /api/vault/resumes` · `PUT / PATCH / DELETE /api/vault/resumes/{resumeId}` — **atomic file-like saved resume units** (create a new `resumeId` unit with a clean 409 on the 10-slot cap / overwrite a unit IN PLACE / rename its title / delete exactly one unit — profile sections and sibling units untouched; `label`/`resumeData` legacy aliases preserved on reads; the legacy `artifacts/resume` endpoints stay live)
-- `POST /api/vault/projects/ingest` · `POST /api/vault/quickcraft/auto-select` — the auto-select answer is **200 OK + `fallbackUsed: true` + `fallbackReason`** (deterministic local matcher) when every AI gateway is exhausted, never a dead-end 502; generative endpoints (draft/ingest/refine) return a clean **503** "AI gateway temporarily overloaded on this network. Please retry in a few seconds." on total gateway exhaustion
+- `POST /api/vault/projects/ingest` · `POST /api/vault/quickcraft/auto-select` — Phase 2: BOTH answer **200 OK + `fallbackUsed: true` + `fallbackReason`** (deterministic local synthesis — auto-select ranks Vault entries; ingest extracts verbatim source bullets + dictionary-scan skills, metadata never guessed) when every AI gateway is exhausted, never a dead-end 502. Only `POST /generate-resume-draft` returns a clean **503** "AI gateway temporarily overloaded on this network. Please retry in a few seconds." on total gateway exhaustion (a full CV draft cannot be faithfully synthesized from raw resume text without hallucinating). Every generative endpoint rides the SAME multi-provider cascade (NVIDIA primary → NVIDIA fallback → OpenRouter → Groq → Gemini) with progressive **20s → 35s → 45s** per-attempt timeouts, jittered backoff, and the empty-response guard (502/503/504/429/timeouts/empty bodies skip to the next endpoint immediately)
 - `POST /api/vault/artifacts/jd|resume|cover-letter` · `DELETE /api/vault/artifacts/{bucket}/{id}`
-- `POST /api/resume/refine-entry`
+- `POST /api/resume/refine-entry` — Phase 2: total gateway exhaustion degrades to the deterministic local fallback (the entry's OWN description, bullet-normalized only — zero new facts) flagged **`fallbackUsed: true`** (200 OK, never a dead-end 503)
 - **Phase 3A (Sandhaan):** `GET /api/sandhaan/profile-skills` · `GET /api/skills/library` · `POST /api/skills/normalize` · `POST /api/sandhaan/search` · `POST /api/sandhaan/save-jd`

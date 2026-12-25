@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-12-25
+
+### Changed — Phase 2: Multi-Provider Failover, Progressive Retries & Local Fallback on ALL Garud Endpoints
+
+- `pipeline/garud_local_fallback.py`: two new deterministic local synthesizers join the QuickCraft auto-select matcher — `local_entry_refine(entry, text_field, max_len)` (the entry's OWN description, bullet-normalized via the shared step6 `_format_bullets` — every other key passes through byte-faithfully, zero new facts) and `local_project_ingest(source_text)` (verbatim source bullet lines first, then metric-rich sentences, then prose sentences honoring the 2-bullet minimum; clamped + deduped). Module docstring scope note updated: the zero dead-end contract now covers EVERY generative Garud endpoint except `/generate-resume-draft` (a full CV draft cannot be faithfully synthesized from raw resume text without hallucinating — it keeps its tested clean-503 contract).
+- `pipeline/step9_entryRefiner.py` (`POST /api/resume/refine-entry` — also powers the /vault AI enhancers + the builder's Enhance-with-Garud menu): the full cascade (progressive 20s → 35s → 45s timeouts, primary → NVIDIA-fallback → OpenRouter → Groq → Gemini, empty-response guard, stricter-JSON retry — all pre-existing shared machinery) now ends in a **200 OK + `fallbackUsed: true` + `fallbackReason`** deterministic local fallback instead of the 503 dead-end when EVERY gateway is exhausted (`GarudGatewayOverloadedError` caught in-module).
+- `pipeline/step7_projectIngest.py` (`POST /api/vault/projects/ingest` — the /vault Smart Ingestion panel): same catch → deterministic local synthesis — verbatim source bullets (re-run through `_clean_bullets` + `_verify_bullets_against_source` so the guardrails stay byte-identical to the AI path), skills from the deterministic canonical dictionary scan (`_extract_verified_skills` with EMPTY AI candidates), `extracted*` metadata NEVER guessed (stays `""`), flagged `fallbackUsed: true`.
+- `auth_vault_schemas.py`: `EntryRefineResponse` + `ProjectIngestResponse` grew the additive `fallbackUsed: bool = False` / `fallbackReason: str = ""` pair (mirrors `QuickCraftAutoSelectResponse`; the healthy AI path always answers `fallbackUsed: false`).
+- Unchanged by design (documented): `POST /generate-resume-draft` keeps its cascade + retries + clean 503 (Step 23 C7); the Karman-o-meter analysis (`/analyse`) is deterministic NLP with NO LLM seam — immune to gateway failures by design.
+- `pipeline/test.py`:
+  • Steps 12/14/15 strict response-contract key-sets extended with the two new fallback keys (+ healthy-path `fallbackUsed: false` assertions).
+  • **NEW Step 25** (`test_step25_garud_failover_and_local_fallback`): refine-entry 502-cascade exhaustion AND empty-response exhaustion → 200 + `fallbackUsed: true` + entry kept byte-faithfully (passthrough keys intact, gateway warning present); projects/ingest 502 exhaustion → 200 + `fallbackUsed: true` + verbatim source bullets (the "50,000 events" line) + dictionary-scan skills (`Python`/`PostgreSQL`/`Power BI`) + metadata never guessed; healthy AI paths stay `fallbackUsed: false` on both endpoints; schema round-trip defaults (`False` / `""`). Fully offline (OpenAI seam patched).
+
+### Verification
+
+- `pipeline/test.py` Steps 1–25 → **exit 0** in `vyapardock_env`.
+- Frontend counterpart: `npm run build` exit 0 · `npx eslint` on all 15 modified/created files exit 0 (see the VyaparDock CHANGELOG).
+
 ## 2026-12-24
 
 ### Changed — Phase 1: 60-char organisation cap · organisationalEmail · strict POR date contract

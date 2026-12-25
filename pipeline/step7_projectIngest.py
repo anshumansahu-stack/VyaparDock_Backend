@@ -34,6 +34,7 @@ from typing import Any, Dict, List
 if __package__:
     from .step6_resumeGenerator import (
         SKILL_TEXT_MAX_LEN,
+        GarudGatewayOverloadedError,
         ResumeGeneratorConfigError,
         ResumeGeneratorUpstreamError,
         _CANONICAL_SKILL_TAGS,
@@ -43,9 +44,11 @@ if __package__:
         _garud_json_completion,
         _split_skill_fragments,
     )
+    from .garud_local_fallback import LOCAL_FALLBACK_REASON, local_project_ingest
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
     from step6_resumeGenerator import (
         SKILL_TEXT_MAX_LEN,
+        GarudGatewayOverloadedError,
         ResumeGeneratorConfigError,
         ResumeGeneratorUpstreamError,
         _CANONICAL_SKILL_TAGS,
@@ -55,6 +58,7 @@ else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
         _garud_json_completion,
         _split_skill_fragments,
     )
+    from garud_local_fallback import LOCAL_FALLBACK_REASON, local_project_ingest
 
 from auth_vault_schemas import ProjectIngestRequest, ProjectIngestResponse
 
@@ -380,12 +384,16 @@ def generate_project_ingest(request: ProjectIngestRequest) -> ProjectIngestRespo
     """Garud-powered smart project ingestion (Subphase 2C).
 
     Mirrors the step6 house pattern end to end: the same NVIDIA NIM client
-    factory, model resolution (primary + one automatic fallback retry),
-    temperature-0.2 JSON-object response format and JSON extraction (mapped to
-    503/502 by the route). Deterministic guardrails run AFTER the model:
-    fabricated bullet metrics are flagged, unverifiable AI skill candidates are
-    dropped, canonical casing is enforced and existing skills are deduped — so
-    the response is always a reviewable suggestion set, never an auto-apply.
+    factory, the multi-provider cascade with progressive 20s/35s/45s timeouts
+    (primary + NVIDIA fallback + configured OpenRouter/Groq/Gemini), empty-
+    response guard and JSON extraction. Deterministic guardrails run AFTER the
+    model: fabricated bullet metrics are flagged, unverifiable AI skill
+    candidates are dropped, canonical casing is enforced and existing skills
+    are deduped — so the response is always a reviewable suggestion set, never
+    an auto-apply. Phase 2 — zero dead-end: total gateway exhaustion degrades
+    to the deterministic local synthesis (verbatim source bullets +
+    dictionary-scan skills; metadata never guessed) flagged ``fallbackUsed:
+    true`` — 200 OK, never a dead-end 503.
     """
     project_type = (
         request.projectType
@@ -428,18 +436,47 @@ def generate_project_ingest(request: ProjectIngestRequest) -> ProjectIngestRespo
     source_text = "\n\n".join(context_parts)
 
     # --- Garud generation (Purification — multi-provider cascade: primary ->
-    # NVIDIA fallback -> configured OpenRouter/Groq/Gemini, empty-response
-    # guard, jittered 0.8s/1.6s backoff, one-shot stricter-JSON reminder.
-    # Total gateway exhaustion raises GarudGatewayOverloadedError — the route
-    # maps it to a clean 503 "AI gateway temporarily overloaded on this
-    # network." (bullet synthesis is generative — no local fallback exists).) ---
+    # NVIDIA fallback -> configured OpenRouter/Groq/Gemini, progressive
+    # 20s/35s/45s timeouts, empty-response guard, jittered 0.8s/1.6s backoff,
+    # one-shot stricter-JSON reminder.
+    # Phase 2 — zero dead-end: total gateway exhaustion (GarudGatewayOverloaded)
+    # degrades to the DETERMINISTIC local synthesis below (verbatim source
+    # bullets + dictionary-scan skills; metadata never guessed) flagged
+    # fallbackUsed: true — 200 OK, never a dead-end 503.) ---
     client = _create_nim_client()
     messages = [
         {"role": "system", "content": INGEST_SYSTEM_PROMPT},
         {"role": "user", "content": _build_ingest_user_prompt(request, source_text)},
     ]
     chain = _garud_chain_for(client)
-    raw = _garud_json_completion(client, messages, chain=chain)
+    try:
+        raw = _garud_json_completion(client, messages, chain=chain)
+    except GarudGatewayOverloadedError:
+        # Deterministic local fallback — the bullets are VERBATIM material from
+        # the user's own README/notes (bullet lines first, then metric-rich
+        # sentences), the skills come from the deterministic canonical
+        # dictionary scan (empty AI candidates), and extracted* metadata stays
+        # "" (never guessed without the model's verified extraction).
+        fallback_bullets, fallback_warnings = local_project_ingest(source_text)
+        warnings.extend(fallback_warnings)
+        fallback_bullets = _clean_bullets(fallback_bullets, warnings)
+        _verify_bullets_against_source(fallback_bullets, source_text, warnings)
+        fallback_skills = _extract_verified_skills(
+            source_text,
+            [],  # no AI candidates — the deterministic pass-1 scan only
+            [str(skill) for skill in (request.existingSkills or [])],
+            warnings,
+        )
+        return ProjectIngestResponse(
+            bullets=fallback_bullets,
+            suggestedSkills=fallback_skills,
+            warnings=warnings,
+            extractedTitle="",
+            extractedStartDate="",
+            extractedEndDate="",
+            fallbackUsed=True,
+            fallbackReason=LOCAL_FALLBACK_REASON,
+        )
 
     bullets = _clean_bullets(raw.get("bullets"), warnings)
     _verify_bullets_against_source(bullets, source_text, warnings)

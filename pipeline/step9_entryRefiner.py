@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Tuple
 
 if __package__:
     from .step6_resumeGenerator import (
+        GarudGatewayOverloadedError,
         ResumeGeneratorConfigError,
         ResumeGeneratorUpstreamError,
         _as_str,
@@ -53,8 +54,10 @@ if __package__:
         _garud_json_completion,
         _sanitize_skillstack,
     )
+    from .garud_local_fallback import LOCAL_FALLBACK_REASON, local_entry_refine
 else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
     from step6_resumeGenerator import (
+        GarudGatewayOverloadedError,
         ResumeGeneratorConfigError,
         ResumeGeneratorUpstreamError,
         _as_str,
@@ -64,6 +67,7 @@ else:  # pragma: no cover - bare-module import (pipeline/test.py path layout)
         _garud_json_completion,
         _sanitize_skillstack,
     )
+    from garud_local_fallback import LOCAL_FALLBACK_REASON, local_entry_refine
 
 from auth_vault_schemas import (
     ENTRY_SECTION_MODES,
@@ -254,7 +258,10 @@ def refine_entry(request: EntryRefineRequest) -> EntryRefineResponse:
     key passes through unchanged and the deterministic guardrails below run
     AFTER the model for EVERY mode, so Garud can never fabricate metrics,
     inject skills or alter facts. Mirrors the step7/step8 house NIM pattern
-    (client factory → 503, fallback-model retry, JSON extraction → 502).
+    (client factory → 503, multi-provider cascade with progressive 20s/35s/45s
+    timeouts, JSON extraction → 502). Phase 2 — zero dead-end: total gateway
+    exhaustion degrades to the deterministic local fallback (the entry's OWN
+    description, bullet-normalized only) flagged ``fallbackUsed: true``.
     """
     section = request.section
     mode = request.mode
@@ -302,12 +309,27 @@ def refine_entry(request: EntryRefineRequest) -> EntryRefineResponse:
         },
     ]
     # Purification — multi-provider cascade (primary -> NVIDIA fallback ->
-    # configured OpenRouter/Groq/Gemini) + empty-response guard + stricter-JSON
-    # reminder. Total gateway exhaustion raises GarudGatewayOverloadedError —
-    # the route maps it to a clean 503 (bullet rewriting is generative — no
-    # local synthesis exists).
+    # configured OpenRouter/Groq/Gemini) + progressive 20s/35s/45s timeouts +
+    # empty-response guard + stricter-JSON reminder.
+    # Phase 2 — zero dead-end: when EVERY gateway fails (GarudGatewayOverloaded),
+    # the deterministic local fallback keeps the entry's OWN description
+    # (bullet-normalized only — zero new facts) and flags fallbackUsed: true
+    # (200 OK — never a dead-end 503).
     chain = _garud_chain_for(client)
-    raw = _garud_json_completion(client, messages, chain=chain)
+    try:
+        raw = _garud_json_completion(client, messages, chain=chain)
+    except GarudGatewayOverloadedError:
+        warnings.append(
+            "The AI gateway was unreachable or overloaded — the deterministic "
+            "local fallback kept your entry unchanged (only the bullet formatting "
+            "was normalized). Nothing was invented; review it manually."
+        )
+        return EntryRefineResponse(
+            refinedEntry=local_entry_refine(entry, text_field, max_len),
+            warnings=warnings,
+            fallbackUsed=True,
+            fallbackReason=LOCAL_FALLBACK_REASON,
+        )
 
     model_text = _extract_model_text(raw, text_field)
     refined = dict(entry)  # passthrough — every non-description key is preserved

@@ -130,6 +130,15 @@ class ProjectIngestResponse(BaseModel):
     the vault YYYY-MM / YYYY-MM-DD format AND appear in the source; "Present"
     is allowed for the end date only when the source says so) and blanked to
     "" otherwise. The frontend auto-fills them into EMPTY project fields only.
+
+    Phase 2 — zero dead-end guarantee: when EVERY upstream AI gateway fails
+    (502/503/504/429/timeout/empty after the full provider cascade), the
+    deterministic local fallback synthesizes the bullets from the USER'S OWN
+    source material (verbatim bullet lines / metric-rich sentences) and the
+    skills from the deterministic canonical dictionary scan — ``extracted*``
+    metadata is NEVER guessed in fallback mode (stays "") — and the response
+    is flagged ``fallbackUsed: true`` + ``fallbackReason`` (200 OK — never a
+    dead-end 503). The healthy AI path always answers ``fallbackUsed: false``.
     """
 
     bullets: List[str] = Field(default_factory=list, description="2-4 ATS-friendly bullet points.")
@@ -150,6 +159,18 @@ class ProjectIngestResponse(BaseModel):
     extractedEndDate: str = Field(
         default="",
         description="End date (YYYY-MM / YYYY-MM-DD / \"Present\") when explicitly stated, else \"\".",
+    )
+    fallbackUsed: bool = Field(
+        default=False,
+        description=(
+            "True when every upstream AI gateway failed and the deterministic "
+            "local synthesis (verbatim source bullets + dictionary-scan skills) "
+            "produced this result instead."
+        ),
+    )
+    fallbackReason: str = Field(
+        default="",
+        description='Human-readable reason ("" unless fallbackUsed).',
     )
 
 
@@ -279,19 +300,38 @@ class EntryRefineRequest(BaseModel):
 
 
 class EntryRefineResponse(BaseModel):
-    """``{ refinedEntry, warnings }`` — guardrail-validated, never auto-applied.
+    """``{ refinedEntry, warnings, fallbackUsed, fallbackReason }`` — guardrail-validated, never auto-applied.
 
     ``refinedEntry`` keeps EVERY original key of the input entry (dates, flags,
     orgs, vault_ids …) unchanged; only the section's description field carries
     the model's refined text. ``warnings`` carry the zero-hallucination
     guardrail notes (stripped fabricated percentages, flagged new metrics,
     stripped out-of-stack skills, bullet-count deviations).
+
+    Phase 2 — zero dead-end guarantee: when EVERY upstream AI gateway fails
+    (502/503/504/429/timeout/empty after the full provider cascade), the
+    deterministic local fallback keeps the entry's OWN description (only the
+    bullet formatting is normalized — zero new facts) and the response is
+    flagged ``fallbackUsed: true`` + ``fallbackReason`` (200 OK — never a
+    dead-end 503). The healthy AI path always answers ``fallbackUsed: false``.
     """
 
     refinedEntry: Dict[str, Any] = Field(
         default_factory=dict, description="The refined entry (same canonical shape as the input)."
     )
     warnings: List[str] = Field(default_factory=list, description="Zero-hallucination guardrail notes.")
+    fallbackUsed: bool = Field(
+        default=False,
+        description=(
+            "True when every upstream AI gateway failed and the deterministic "
+            "local fallback (entry kept, bullet formatting normalized) produced "
+            "this result instead."
+        ),
+    )
+    fallbackReason: str = Field(
+        default="",
+        description='Human-readable reason ("" unless fallbackUsed).',
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1271,10 +1271,14 @@ def test_step12_project_ingest():
     # FINAL v2 polish — the response contract grew the three README-metadata
     # keys (extractedTitle / extractedStartDate / extractedEndDate); this
     # fixture's mocked completion returns none of them, so they default to "".
+    # Phase 2 — the zero dead-end contract grew fallbackUsed / fallbackReason
+    # (the healthy AI path answers fallbackUsed: false).
     assert set(body.keys()) == {
         "bullets", "suggestedSkills", "warnings",
         "extractedTitle", "extractedStartDate", "extractedEndDate",
+        "fallbackUsed", "fallbackReason",
     }, "Step 12 failed: response contract keys"
+    assert body["fallbackUsed"] is False, "Step 12 failed: healthy path flagged fallbackUsed"
     assert body["bullets"], "Step 12 failed: bullets empty on proof-URL flow"
     assert any("proof url" in w.lower() for w in body["warnings"]), (
         "Step 12 failed: fetch-fallback warning missing"
@@ -1687,7 +1691,11 @@ def test_step14_entry_refine_and_tag_audit():
         ok = http.post(url, json={"section": "experiences", "mode": "detailed", "entry": exp_entry})
     assert ok.status_code == 200, f"Step 14 failed: experiences status {ok.status_code}: {ok.text}"
     body = ok.json()
-    assert set(body.keys()) == {"refinedEntry", "warnings"}, "Step 14 failed: response keys"
+    # Phase 2 — the zero dead-end contract grew fallbackUsed / fallbackReason.
+    assert set(body.keys()) == {
+        "refinedEntry", "warnings", "fallbackUsed", "fallbackReason",
+    }, "Step 14 failed: response keys"
+    assert body["fallbackUsed"] is False, "Step 14 failed: healthy path flagged fallbackUsed"
     refined = body["refinedEntry"]
     assert refined["jobtitle"] == "Data Engineer", "Step 14 failed: model renamed the jobtitle"
     assert refined["employer"] == "Acme" and refined["endDate"] == "Present", (
@@ -2011,9 +2019,11 @@ def test_step15_vault_completion_and_readme_metadata():
         })
     assert ok.status_code == 200, f"Step 15 failed: ingest status {ok.status_code}"
     body = ok.json()
+    # Phase 2 — the zero dead-end contract grew fallbackUsed / fallbackReason.
     assert set(body.keys()) == {
         "bullets", "suggestedSkills", "warnings",
         "extractedTitle", "extractedStartDate", "extractedEndDate",
+        "fallbackUsed", "fallbackReason",
     }, f"Step 15 failed: response contract keys: {sorted(body.keys())}"
     assert body["extractedTitle"] == "Netflix Content Analysis", "Step 15 failed: HTTP title"
     assert body["extractedStartDate"] == "2024-09", "Step 15 failed: HTTP YYYY-MM start"
@@ -4982,3 +4992,203 @@ def test_step24_org_cap_orgemail_por_dates_edit_resume_route():
 
 
 test_step24_org_cap_orgemail_por_dates_edit_resume_route()
+# ===========================================================================
+# Step 25 (Phase 2): multi-provider failover + progressive retries + the
+# deterministic LOCAL FALLBACK across every generative Garud endpoint —
+# /api/resume/refine-entry and /api/vault/projects/ingest answer 200 OK +
+# fallbackUsed when the full cascade (502 / empty-response) is exhausted,
+# and the healthy AI path stays fallbackUsed: false. QuickCraft auto-pick's
+# fallback is asserted in Step 23 (C6); /generate-resume-draft keeps its
+# tested clean-503 contract (Step 23 C7); the Karman analysis is deterministic
+# NLP with no LLM seam (immune by design). Fully offline — the OpenAI seam is
+# patched, no network calls.
+# ===========================================================================
+def test_step25_garud_failover_and_local_fallback():
+    import contextlib
+    import io
+    import json
+    import os
+    from unittest.mock import MagicMock, patch
+
+    import pipeline.step7_projectIngest as pipeline_step7
+    import pipeline.step9_entryRefiner as pipeline_step9
+    from auth_vault_schemas import EntryRefineResponse, ProjectIngestResponse
+    from pipeline.garud_local_fallback import LOCAL_FALLBACK_REASON
+
+    print("\n===== STEP 25: GARUD FAILOVER + LOCAL FALLBACK (refine / ingest) =====")
+
+    class FakeNimStatusError(Exception):
+        """Duck-typed upstream status error (same seam as Step 22/23)."""
+
+        def __init__(self, status_code):
+            super().__init__(f"upstream status {status_code}")
+            self.status_code = status_code
+
+    def _ok_completion(content):
+        choice = MagicMock()
+        choice.message.content = content
+        completion = MagicMock()
+        completion.choices = [choice]
+        return completion
+
+    def _dead_client():
+        """Every attempt answers a retryable 502 Bad Gateway."""
+        client = MagicMock()
+        client.chat.completions.create = MagicMock(
+            side_effect=[FakeNimStatusError(502)] * 5
+        )
+        return client
+
+    def _empty_client():
+        """Every attempt answers 200 OK with a whitespace-only body."""
+        client = MagicMock()
+        client.chat.completions.create = MagicMock(return_value=_ok_completion("   "))
+        return client
+
+    def _healthy_client(content):
+        client = MagicMock()
+        client.chat.completions.create = MagicMock(return_value=_ok_completion(content))
+        return client
+
+    model_env = {
+        "NVIDIA_RESUME_MODEL": "qwen-test",
+        "NVIDIA_FALLBACK_MODEL": "gemma-test",
+        # Deterministic cascade: no secondary providers configured.
+        "OPENROUTER_API_KEY": "",
+        "GROQ_API_KEY": "",
+        "GEMINI_API_KEY": "",
+    }
+    http = TestClient(app)
+
+    entry = {
+        "jobtitle": "Data Analyst Intern",
+        "employer": "Acme",
+        "jobdescription": "– Built dashboards with Power BI\n– Wrote SQL queries",
+    }
+
+    # --- 1. refine-entry: 502 cascade exhaustion -> local fallback (200) -----
+    with patch.object(pipeline_step9, "_create_nim_client", return_value=_dead_client()), \
+         patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()):
+        resp = http.post("/api/resume/refine-entry", json={
+            "section": "experiences", "mode": "moderate", "entry": entry,
+        })
+    assert resp.status_code == 200, (
+        f"Step 25 failed: refine 502 fallback {resp.status_code}: {resp.text}"
+    )
+    body = resp.json()
+    assert body["fallbackUsed"] is True, "Step 25 failed: refine fallbackUsed flag"
+    assert body["fallbackReason"] == LOCAL_FALLBACK_REASON, (
+        "Step 25 failed: refine fallbackReason"
+    )
+    # The entry's OWN text survives byte-faithfully (idempotent bullet format)
+    # and every other key passes through — zero hallucination by construction.
+    assert body["refinedEntry"]["jobdescription"] == entry["jobdescription"], (
+        f"Step 25 failed: fallback rewrote the entry text: {body['refinedEntry']}"
+    )
+    assert body["refinedEntry"]["employer"] == "Acme", (
+        "Step 25 failed: passthrough key lost"
+    )
+    assert any("gateway" in w.lower() for w in body["warnings"]), (
+        f"Step 25 failed: no fallback warning: {body['warnings']}"
+    )
+
+    # --- 2. refine-entry: empty-response exhaustion -> same fallback ---------
+    with patch.object(pipeline_step9, "_create_nim_client", return_value=_empty_client()), \
+         patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()):
+        resp_empty = http.post("/api/resume/refine-entry", json={
+            "section": "experiences", "mode": "moderate", "entry": entry,
+        })
+    assert resp_empty.status_code == 200 and resp_empty.json()["fallbackUsed"] is True, (
+        "Step 25 failed: empty-response exhaustion did not fall back"
+    )
+    # --- 3. projects/ingest: 502 exhaustion -> deterministic local bullets ---
+    readme = (
+        "# Sales Dashboard\n"
+        "- Built an ETL pipeline ingesting 50,000 events with Python and Airflow\n"
+        "- Designed Power BI dashboards for 3 stakeholder teams\n"
+        "Tech stack: Python, PostgreSQL, Power BI\n"
+    )
+    with patch.object(pipeline_step7, "_create_nim_client", return_value=_dead_client()), \
+         patch.dict(os.environ, model_env, clear=False), \
+         patch("time.sleep"), \
+         contextlib.redirect_stdout(io.StringIO()):
+        resp_ingest = http.post("/api/vault/projects/ingest", json={
+            "projectType": "technical", "title": "", "rawText": readme,
+            "proofUrl": "", "existingSkills": [],
+        })
+    assert resp_ingest.status_code == 200, (
+        f"Step 25 failed: ingest 502 fallback {resp_ingest.status_code}: {resp_ingest.text}"
+    )
+    ingest_body = resp_ingest.json()
+    assert ingest_body["fallbackUsed"] is True and (
+        ingest_body["fallbackReason"] == LOCAL_FALLBACK_REASON
+    ), "Step 25 failed: ingest fallback flags"
+    assert 2 <= len(ingest_body["bullets"]) <= 4, (
+        f"Step 25 failed: local bullet count {len(ingest_body['bullets'])}"
+    )
+    assert any("50,000" in b for b in ingest_body["bullets"]), (
+        f"Step 25 failed: verbatim source bullet missing: {ingest_body['bullets']}"
+    )
+    assert {"Python", "PostgreSQL", "Power BI"} <= set(ingest_body["suggestedSkills"]), (
+        f"Step 25 failed: dictionary-scan skills missing: {ingest_body['suggestedSkills']}"
+    )
+    # Metadata is NEVER guessed in fallback mode.
+    assert ingest_body["extractedTitle"] == "" and (
+        ingest_body["extractedStartDate"] == "" and ingest_body["extractedEndDate"] == ""
+    ), "Step 25 failed: fallback guessed metadata"
+
+    # --- 4. healthy AI path unaffected (fallbackUsed stays false) -------------
+    refine_content = json.dumps({
+        "refinedEntry": {
+            "jobdescription": "– Built Power BI dashboards for 3 stakeholder teams",
+        }
+    })
+    with patch.object(pipeline_step9, "_create_nim_client", return_value=_healthy_client(refine_content)), \
+         patch.dict(os.environ, model_env, clear=False), \
+         contextlib.redirect_stdout(io.StringIO()):
+        resp_ok = http.post("/api/resume/refine-entry", json={
+            "section": "experiences", "mode": "moderate", "entry": entry,
+        })
+    assert resp_ok.status_code == 200 and resp_ok.json()["fallbackUsed"] is False, (
+        "Step 25 failed: healthy refine path flagged fallbackUsed"
+    )
+    assert resp_ok.json()["refinedEntry"]["jobdescription"].startswith("– Built Power BI"), (
+        "Step 25 failed: healthy refine text not applied"
+    )
+
+    ingest_content = json.dumps({
+        "bullets": ["Built an ETL pipeline with Python"],
+        "candidate_skills": ["Python"],
+        "extracted_title": "",
+        "extracted_start_date": "",
+        "extracted_end_date": "",
+    })
+    with patch.object(pipeline_step7, "_create_nim_client", return_value=_healthy_client(ingest_content)), \
+         patch.dict(os.environ, model_env, clear=False), \
+         contextlib.redirect_stdout(io.StringIO()):
+        resp_ingest_ok = http.post("/api/vault/projects/ingest", json={
+            "projectType": "technical", "title": "", "rawText": readme,
+            "proofUrl": "", "existingSkills": [],
+        })
+    assert resp_ingest_ok.status_code == 200 and resp_ingest_ok.json()["fallbackUsed"] is False, (
+        "Step 25 failed: healthy ingest path flagged fallbackUsed"
+    )
+
+    # --- 5. schema round-trip: fallback fields default False / "" ------------
+    assert EntryRefineResponse().fallbackUsed is False and EntryRefineResponse().fallbackReason == ""
+    assert ProjectIngestResponse().fallbackUsed is False and ProjectIngestResponse().fallbackReason == ""
+    assert {"fallbackUsed", "fallbackReason"} <= set(EntryRefineResponse().model_dump())
+    assert {"fallbackUsed", "fallbackReason"} <= set(ProjectIngestResponse().model_dump())
+
+    print(
+        "refine-entry: 502 + empty-response exhaustion -> 200 fallbackUsed (entry kept byte-faithful) | "
+        "projects/ingest: 502 exhaustion -> 200 fallbackUsed (verbatim source bullets + dictionary-scan "
+        "skills, metadata never guessed) | healthy paths fallbackUsed: false | schema defaults OK"
+    )
+
+
+test_step25_garud_failover_and_local_fallback()
