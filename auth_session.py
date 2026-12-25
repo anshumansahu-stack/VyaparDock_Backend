@@ -28,8 +28,10 @@ SESSION_COOKIE_NAME = "vyapar_session"
 JWT_ALGORITHM = "HS256"
 SESSION_TTL_DAYS = 7
 
-# The exact 13-key create_resume personalDetails schema (the scalar half of
+# The exact 14-key create_resume personalDetails schema (the scalar half of
 # step6 TOP_LEVEL_KEYS) — the vault's personalDetails section is bound to it.
+# Phase 1 added the OPTIONAL `organisationalEmail` (strict email regex on the
+# frontend; the vault stores it as entered and never requires it).
 PERSONAL_DETAILS_KEYS: tuple[str, ...] = (
     "firstname",
     "lastname",
@@ -38,6 +40,7 @@ PERSONAL_DETAILS_KEYS: tuple[str, ...] = (
     "phone",
     "altphone",
     "email",
+    "organisationalEmail",
     "github",
     "linkedin",
     "city",
@@ -149,7 +152,7 @@ async def get_current_user(request: Request) -> Dict[str, Any]:
 
 def extract_personal_details_from_google(payload: Dict[str, Any]) -> Dict[str, str]:
     """First-login baseline: map a VERIFIED Google id_token payload onto the
-    exact 13-key ``create_resume`` personalDetails schema.
+    exact 14-key ``create_resume`` personalDetails schema.
 
     Only fields Google actually asserts are populated (given_name /
     family_name — or a full-name split when they are absent — plus email);

@@ -5,8 +5,13 @@
   PUT /api/vault — persist the full vault: every write runs through
                    vault_store.sanitize_vault_payload (strict personalDetails
                    schema, canonical skill-tag casing via the existing
-                   step6 pipeline, stable vault_ids) and returns the stored
-                   document with the updated completion percentage + band.
+                   step6 pipeline, stable vault_ids, strict ISO Projects/POR
+                   dates) and returns the stored document with the updated
+                   completion percentage + band. Phase 1 — the strict POR date
+                   contract (mandatory YYYY-MM-DD startDate + endDate unless
+                   isCurrent / "Present") is enforced by
+                   vault_store.validate_responsibility_dates: a violation
+                   answers HTTP 422 with the exact field-path errors.
 """
 
 from __future__ import annotations
@@ -62,6 +67,7 @@ from vault_store import (
     sanitize_vault_payload,
     save_vault_document,
     update_resume_unit,
+    validate_responsibility_dates,
     upsert_saved_cover_letter,
     upsert_saved_jd,
     upsert_saved_resume,
@@ -101,6 +107,19 @@ async def put_vault(
 ) -> VaultResponse:
     """Persist the full master_vault (sanitized) + return updated completion."""
     cleaned = sanitize_vault_payload(payload.model_dump())
+    # Phase 1 — strict Positions of Responsibility date contract: mandatory
+    # ISO startDate + endDate (unless isCurrent / "Present"). The cleaned
+    # payload already ISO-normalized the dates, so a remaining blank/malformed
+    # value is a genuine user-input error → HTTP 422 with field-path details.
+    date_errors = validate_responsibility_dates(cleaned)
+    if date_errors:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Positions of Responsibility date validation failed: "
+                + "; ".join(date_errors)
+            ),
+        )
     # FINAL v2 — the PUT carries ONLY the 7 User Info sections; PRESERVE the
     # stored artifact buckets (read-modify-write) so a profile save never
     # wipes JD / resume / cover-letter storage.

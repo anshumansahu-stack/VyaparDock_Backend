@@ -4,7 +4,8 @@ The vault is the user's persistent master-CV document (exactly one per
 ``user_id``). Its shape is bound 1:1 to the frontend ``create_resume`` JSON
 schema:
 
-  personalDetails  → the exact 13 scalar keys (``PERSONAL_DETAILS_KEYS``)
+  personalDetails  → the exact 14 scalar keys (``PERSONAL_DETAILS_KEYS`` —
+                     Phase 1 added the OPTIONAL ``organisationalEmail``)
   education        → [{ vault_id, organisation, startDate, endDate, degree,
                         studyboard, cgpa, isCurrent, edudescription }]
   experiences      → [{ vault_id, jobtitle, startDate, jobstate, employer,
@@ -17,9 +18,21 @@ schema:
                        "non_technical"), proofUrl (http(s) proof-of-work link)
                        and sourceNotes (raw README/notes text fed to the
                        /api/vault/projects/ingest Garud analysis).
+                     Phase 1 — startDate/endDate are stored in STRICT ISO
+                       YYYY-MM-DD form (legacy strings like "2024-09" /
+                       "Sep 2024" / "2023" normalize via the step6
+                       _normalize_date rules; an empty end date of a current
+                       entry becomes "Present"; invalid NON-EMPTY values blank
+                       out for manual correction).
   technicalSkills  → [{ vault_id, category, skillList }]
   responsibilities → [{ vault_id, position, startDate, organisation, endDate,
                         posdescription, isCurrent }]
+                     Phase 1 — same strict ISO startDate/endDate storage rule
+                       as projects, PLUS the mandatory-date contract enforced
+                       by ``validate_responsibility_dates`` (PUT /api/vault
+                       answers HTTP 422 when a content-carrying POR entry has
+                       a blank / malformed startDate, or a blank / malformed
+                       endDate while it is NOT current and NOT "Present").
   achievements     → [{ vault_id, achtitle, achdesc }]
 
 Sanitization policy (deliberate split):
@@ -29,16 +42,20 @@ Sanitization policy (deliberate split):
     splitting, canonicalTags.json casing like mysql → MySQL, case-insensitive
     dedupe and the length caps). Byte-identical rules to the builder and the
     AI draft sanitizer — the canonical skill rules are never re-invented.
-  • Dates / descriptions are stored AS ENTERED (stripped strings only). The
-    builder's Garud default-date rule (empty start → today) is intentionally
-    NOT applied here: a vault must never fabricate dates the user didn't type.
+  • Dates / descriptions are stored AS ENTERED (stripped strings only) — with
+    ONE Phase 1 exception: the Projects + Positions of Responsibility
+    ``startDate``/``endDate`` values are normalized to strict ISO YYYY-MM-DD
+    (the step6 ``_normalize_date`` rules — never the Garud default-date rule:
+    a vault must never fabricate dates the user didn't type; an empty end date
+    of a CURRENT entry becomes "Present", an invalid NON-EMPTY value blanks out
+    for manual correction).
   • Every item carries a stable ``vault_id`` UUID — incoming values
     round-trip unchanged so the frontend can key lists across saves; unknown
     / malformed values are replaced with a fresh UUID.
   • Unknown keys are dropped (the personalDetails 13-key schema is strict).
 
 Completion model (weighted, sums to 100) — FINAL v2 polish:
-  personalDetails 25 (filled keys / 13) · education 15 · experiences 15 ·
+  personalDetails 25 (filled keys / 14) · education 15 · experiences 15 ·
   projects 10 · technicalSkills 20 · responsibilities 10 · achievements 5 —
   each array section scores its FULL weight as soon as it carries at least
   ONE VALID entry (any non-empty field; ghost/blank cards never count), so
@@ -81,6 +98,11 @@ from pipeline.step6_resumeGenerator import (
     # casing/splitting rules with the builder + AI draft sanitizer).
     _sanitize_skillstack,
     _sanitize_technical_skills,
+    # Phase 1 — the SAME date normalizer the AI draft sanitizer uses, reused
+    # verbatim so vault-stored Projects/POR dates are byte-identical to the
+    # builder drafts ("2024-09" → "2024-09-01", "Sep 2024" → "2024-09-01",
+    # "2023" → "2023-01-01", invalid → "", empty+current end → "Present").
+    _normalize_date,
 )
 
 # Per-section item keys — the exact create_resume schema (step6
@@ -104,6 +126,15 @@ _SECTION_ITEM_KEYS: Dict[str, tuple[str, ...]] = {
     ),
     "achievements": ("achtitle", "achdesc"),
 }
+
+# Phase 1 — strict ISO date STORAGE sections: every startDate/endDate value in
+# these sections is normalized to YYYY-MM-DD (or "Present") on every sanitize
+# pass, so the HTML5 <input type="date"> form inputs and PagePreview never
+# desync on legacy strings ("2024-09", "Sep 2024", "2023", ...).
+ISO_NORMALIZED_DATE_SECTIONS: Tuple[str, ...] = ("projects", "responsibilities")
+
+# Strict ISO calendar-date pattern (YYYY-MM-DD) used by the POR validator.
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Completion weighting (sums to 100) + array scoring rule.
 COMPLETION_WEIGHTS: Dict[str, int] = {
@@ -202,19 +233,31 @@ def sanitize_vault_payload(raw: Any) -> Dict[str, Any]:
         if not isinstance(items, list):
             return []
         keys = _SECTION_ITEM_KEYS[section]
+        normalize_dates = section in ISO_NORMALIZED_DATE_SECTIONS
         out: List[Dict[str, Any]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
+            # Parsed FIRST so the endDate normalization can honour the
+            # isCurrent ↔ "Present" invariant in the same pass.
+            is_current = _clean_bool(item.get("isCurrent"))
             cleaned: Dict[str, Any] = {}
             for key in keys:
                 if key == "isCurrent":
-                    cleaned[key] = _clean_bool(item.get(key))
+                    cleaned[key] = is_current
                 elif key == "skillstack":
                     # Canonical skillstack pipeline (5-tag cap, ≤25-char tags,
                     # fragment splitting, canonicalTags.json casing, dedupe).
                     warnings: List[str] = []
                     cleaned[key] = _sanitize_skillstack(item.get(key), warnings)
+                elif normalize_dates and key in ("startDate", "endDate"):
+                    # Phase 1 — strict ISO storage for Projects + POR dates.
+                    # NEVER the Garud default-date rule: a vault must not
+                    # fabricate dates (empty stays "" / "Present"-for-current;
+                    # invalid NON-EMPTY values blank out for manual correction).
+                    cleaned[key] = _normalize_date(
+                        item.get(key), is_current if key == "endDate" else False
+                    )
                 else:
                     cleaned[key] = _clean_text(item.get(key))
             cleaned["vault_id"] = _ensure_vault_id(item)
@@ -276,6 +319,56 @@ def _entry_has_content(entry: Any) -> bool:
         else:
             return True
     return False
+
+
+def validate_responsibility_dates(vault: Any) -> List[str]:
+    """Phase 1 — strict Positions of Responsibility date contract.
+
+    Runs on a CLEANED vault (``sanitize_vault_payload`` output — Projects/POR
+    dates are already ISO-normalized by then). Every CONTENT-CARRYING
+    responsibilities entry must carry:
+
+      • a non-empty ``startDate`` in strict ``YYYY-MM-DD`` format;
+      • a non-empty ``endDate`` in strict ``YYYY-MM-DD`` format (or the
+        literal ``"Present"``) UNLESS the entry is marked ``isCurrent``.
+
+    Ghost entries (a freshly added but untouched card — no content beyond
+    ``vault_id``/``isCurrent``) NEVER block a save, mirroring the completion
+    model's ghost rule. Returns a list of human-readable, field-path-prefixed
+    error strings (empty list = valid); ``PUT /api/vault`` maps a non-empty
+    list to HTTP 422.
+    """
+    errors: List[str] = []
+    entries = vault.get("responsibilities") if isinstance(vault, dict) else None
+    if not isinstance(entries, list):
+        return errors
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or not _entry_has_content(entry):
+            continue
+        label = str(entry.get("position") or "").strip() or f"entry #{index + 1}"
+        start = str(entry.get("startDate") or "").strip()
+        end = str(entry.get("endDate") or "").strip()
+        is_current = _clean_bool(entry.get("isCurrent"))
+        if not start:
+            errors.append(
+                f"responsibilities[{index}] ({label}): startDate is mandatory"
+            )
+        elif not _ISO_DATE_RE.match(start):
+            errors.append(
+                f"responsibilities[{index}] ({label}): startDate must be strict YYYY-MM-DD"
+            )
+        if not is_current and end != "Present":
+            if not end:
+                errors.append(
+                    f"responsibilities[{index}] ({label}): endDate is mandatory "
+                    "(or tick 'Current')"
+                )
+            elif not _ISO_DATE_RE.match(end):
+                errors.append(
+                    f"responsibilities[{index}] ({label}): endDate must be strict "
+                    'YYYY-MM-DD or "Present"'
+                )
+    return errors
 
 
 def compute_completion(vault: Any) -> int:

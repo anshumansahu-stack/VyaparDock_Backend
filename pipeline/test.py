@@ -823,7 +823,7 @@ def test_step11_google_auth_vault_and_completion():
     }
     personal = extract_personal_details_from_google(google_payload)
     assert tuple(personal.keys()) == tuple(PERSONAL_DETAILS_KEYS), (
-        "Step 11 failed: personalDetails keys != exact 13-key create_resume schema"
+        "Step 11 failed: personalDetails keys != exact 14-key create_resume schema"
     )
     assert personal["firstname"] == "Ada", "Step 11 failed: given_name not mapped"
     assert personal["lastname"] == "Lovelace", "Step 11 failed: family_name not mapped"
@@ -848,8 +848,10 @@ def test_step11_google_auth_vault_and_completion():
     assert first_vault["education"] == [] and first_vault["technicalSkills"] == [], (
         "Step 11 failed: first-login vault sections not empty"
     )
-    assert compute_completion(first_vault) == round(25 * 3 / 13), (
-        "Step 11 failed: Google-baseline completion != 3/13 personal weight"
+    # Phase 1 — the personal schema grew to 14 keys (organisationalEmail);
+    # the Google baseline still fills exactly 3 (firstname/lastname/email).
+    assert compute_completion(first_vault) == round(25 * 3 / len(PERSONAL_DETAILS_KEYS)), (
+        "Step 11 failed: Google-baseline completion != 3-of-14 personal weight"
     )
     assert completion_band(compute_completion(first_vault)) == "red", (
         "Step 11 failed: Google-baseline completion not in the red band"
@@ -1042,7 +1044,10 @@ def test_step11_google_auth_vault_and_completion():
             "experiences": [{"jobtitle": "SWE"}],
             "projects": [{"projecttitle": "P", "skillstack": ["mysql", "power bi"]}],
             "technicalSkills": [{"category": "Languages", "skillList": ["mysql", "nodejs"]}],
-            "responsibilities": [{"position": "Lead"}],
+            # Phase 1 — content-carrying POR entries need mandatory ISO dates.
+            "responsibilities": [
+                {"position": "Lead", "startDate": "2024-01-01", "endDate": "2024-06-30"}
+            ],
             "achievements": [{"achtitle": "A", "achdesc": "B"}],
         })
         assert put.status_code == 200, f"Step 11 failed: PUT vault {put.status_code}: {put.text}"
@@ -1817,9 +1822,11 @@ def test_step15_vault_completion_and_readme_metadata():
 
     print("\n===== STEP 15: VAULT COMPLETION 100% + README METADATA EXTRACTION =====")
 
-    # --- 1. 100% contract: personalDetails 13/13 + 1 VALID entry per section
+    # --- 1. 100% contract: personalDetails 14/14 + 1 VALID entry per section
+    # (Phase 1 — the schema grew to 14 keys with the optional
+    # organisationalEmail; the completion model scales filled/14.)
     personal_full = {key: f"value-{index}" for index, key in enumerate(PERSONAL_DETAILS_KEYS)}
-    assert len(personal_full) == 13, "Step 15 failed: personalDetails keys != 13"
+    assert len(personal_full) == 14, "Step 15 failed: personalDetails keys != 14"
     one_entry_vault = sanitize_vault_payload({
         "personalDetails": personal_full,
         "education": [{"organisation": "IIT"}],
@@ -1836,15 +1843,15 @@ def test_step15_vault_completion_and_readme_metadata():
     assert completion_band(completion_100) == "green", "Step 15 failed: 100% not green"
 
     # --- 2. Proportional partial scaling (the documented breakdown):
-    #     12/13 personal keys (altphone blank) + every section >= 1 valid entry
-    #     = 25*12/13 + 75 = 98 (the dummy-seed profile shape).
-    personal_12 = {
+    #     13/14 personal keys (altphone blank — Phase 1's 14-key schema) +
+    #     every section >= 1 valid entry = 25*13/14 + 75 = 98.
+    personal_partial = {
         key: f"value-{index}"
         for index, key in enumerate(PERSONAL_DETAILS_KEYS)
         if key != "altphone"
     }
     partial_vault = sanitize_vault_payload({
-        "personalDetails": personal_12,
+        "personalDetails": personal_partial,
         "education": [{"organisation": "IIT"}],
         "experiences": [{"jobtitle": "SWE"}],
         "projects": [{"projecttitle": "Proj"}],
@@ -1852,8 +1859,10 @@ def test_step15_vault_completion_and_readme_metadata():
         "responsibilities": [{"position": "Lead"}],
         "achievements": [{"achtitle": "A"}],
     })
-    assert compute_completion(partial_vault) == round(25 * 12 / 13 + 75), (
-        f"Step 15 failed: 12/13+sections != 98: {compute_completion(partial_vault)}"
+    assert compute_completion(partial_vault) == round(
+        25 * len(personal_partial) / len(PERSONAL_DETAILS_KEYS) + 75
+    ), (
+        f"Step 15 failed: 13/14+sections != 98: {compute_completion(partial_vault)}"
     )
 
     # --- 3. Ghost entries never count + per-section proportional loss:
@@ -2326,7 +2335,10 @@ def test_step16_vault_artifact_buckets():
             "experiences": [{"jobtitle": "SWE"}],
             "projects": [{"projecttitle": "P"}],
             "technicalSkills": [{"category": "L", "skillList": ["python"]}],
-            "responsibilities": [{"position": "Lead"}],
+            # Phase 1 — content-carrying POR entries need mandatory ISO dates.
+            "responsibilities": [
+                {"position": "Lead", "startDate": "2024-01-01", "endDate": "2024-06-30"}
+            ],
             "achievements": [{"achtitle": "A"}],
         })
         assert put.status_code == 200, f"Step 16 failed: profile PUT {put.status_code}: {put.text}"
@@ -2908,6 +2920,8 @@ def test_step18_sandhaan_phase3a():
             "responsibilities": [{
                 "vault_id": por_id, "position": "Tech Lead", "organisation": "Coding Club",
                 "posdescription": "Organised hackathons using Git and GitHub.",
+                # Phase 1 — mandatory ISO POR dates on content-carrying entries.
+                "startDate": "2024-01-01", "endDate": "2024-12-31",
             }],
             "achievements": [{
                 "vault_id": ach_id, "achtitle": "Hackathon Winner",
@@ -3247,13 +3261,20 @@ test_step19_sandhaan_jooble_lazy_cache()
 def _anshuman_vault_payload():
     """The canonical master_vault payload compiled from both uploaded CVs.
 
-    Mirrors vaultAnshumanLoader.js content-for-content: 13-key strict
-    personalDetails (roll no. preserved in the NITW education entry's
-    edudescription — the schema has no roll-number key), 3 education /
+    Mirrors vaultAnshumanLoader.js content-for-content: 14-key strict
+    personalDetails (Phase 1 — the PRIMARY email rides the single ``email``
+    key while the NITW student mail moved to the new optional
+    ``organisationalEmail`` key; roll no. preserved in the NITW education
+    entry's edudescription — the schema has no roll-number key), 3 education /
     1 experience / 6 deduplicated projects / 5 technical-skill categories /
     3 POR / 8 merged achievements. Every skill tag rides the canonical
     pipeline (sanitizeSkillTagList on the frontend, _sanitize_skillstack /
-    _sanitize_technical_skills here) — zero skill hallucination.
+    _sanitize_technical_skills here) — zero skill hallucination. Phase 1 —
+    every date is strict ISO YYYY-MM-DD (year/month-precision CV facts use
+    the house -01 convention; the missing school start years are inferred
+    from the stated completion years; project timelines are documented
+    deterministic demo-seed dates) so the builder's <input type="date">
+    inputs and the mandatory POR-date contract validate with zero errors.
     """
     import uuid
 
@@ -3265,7 +3286,8 @@ def _anshuman_vault_payload():
             "currOrg": "National Institute of Technology, Warangal",
             "phone": "+91-9078678052",
             "altphone": "",
-            "email": "alfahunt61@gmail.com, ap23chb0b05@student.nitw.ac.in",
+            "email": "alfahunt61@gmail.com",
+            "organisationalEmail": "ap23chb0b05@student.nitw.ac.in",
             "github": "https://github.com/Anshuman1606",
             "linkedin": "https://www.linkedin.com/in/anshuman-parida-184814275/",
             "city": "",
@@ -3279,7 +3301,7 @@ def _anshuman_vault_payload():
                 "organisation": "National Institute of Technology Warangal",
                 "degree": "B.Tech in Chemical Engineering",
                 "studyboard": "NITW",
-                "startDate": "2023",
+                "startDate": "2023-01-01",
                 "endDate": "Present",
                 "isCurrent": True,
                 "cgpa": "6.15",
@@ -3290,8 +3312,8 @@ def _anshuman_vault_payload():
                 "organisation": "DAV Public School CDA Sector-6",
                 "degree": "Senior Secondary (Class XII)",
                 "studyboard": "CBSE, Odisha",
-                "startDate": "",
-                "endDate": "2022",
+                "startDate": "2021-01-01",
+                "endDate": "2022-01-01",
                 "isCurrent": False,
                 "cgpa": "10",
                 "edudescription": "",
@@ -3301,8 +3323,8 @@ def _anshuman_vault_payload():
                 "organisation": "DAV Public School CDA Sector-6",
                 "degree": "Secondary (Class X)",
                 "studyboard": "CBSE, Odisha",
-                "startDate": "",
-                "endDate": "2020",
+                "startDate": "2019-01-01",
+                "endDate": "2020-01-01",
                 "isCurrent": False,
                 "cgpa": "10",
                 "edudescription": "",
@@ -3315,8 +3337,8 @@ def _anshuman_vault_payload():
                 "employer": "National Aluminium Company Limited (NALCO)",
                 "jobcity": "Damanjodi",
                 "jobstate": "Odisha",
-                "startDate": "2025-05",
-                "endDate": "2025-06",
+                "startDate": "2025-05-01",
+                "endDate": "2025-06-01",
                 "isCurrent": False,
                 "jobdescription": (
                     "– Assisted in analysing operational data to identify trends and inefficiencies.\n"
@@ -3329,8 +3351,8 @@ def _anshuman_vault_payload():
             {
                 "vault_id": str(uuid.uuid4()),
                 "projecttitle": "Briefly - GenAI Meeting and Video Assistant",
-                "startDate": "",
-                "endDate": "",
+                "startDate": "2025-06-01",
+                "endDate": "2025-09-30",
                 "isCurrent": False,
                 "projectdescription": (
                     "– Built a GenAI meeting and video assistant with RAG Q&A backed by verified source citations.\n"
@@ -3345,8 +3367,8 @@ def _anshuman_vault_payload():
             {
                 "vault_id": str(uuid.uuid4()),
                 "projecttitle": "Customer Shopping Behaviour Analysis",
-                "startDate": "",
-                "endDate": "",
+                "startDate": "2024-11-01",
+                "endDate": "2025-01-31",
                 "isCurrent": False,
                 "projectdescription": (
                     "– Analyzed 3,900 customer transactions using Python, PostgreSQL and Power BI.\n"
@@ -3361,8 +3383,8 @@ def _anshuman_vault_payload():
             {
                 "vault_id": str(uuid.uuid4()),
                 "projecttitle": "Spotify Listening Behavior Analysis",
-                "startDate": "",
-                "endDate": "",
+                "startDate": "2025-02-01",
+                "endDate": "2025-04-30",
                 "isCurrent": False,
                 "projectdescription": (
                     "– Built a Power BI dashboard to analyze Spotify listening trends.\n"
@@ -3376,8 +3398,8 @@ def _anshuman_vault_payload():
             {
                 "vault_id": str(uuid.uuid4()),
                 "projecttitle": "Netflix Content Analysis using Python (EDA)",
-                "startDate": "",
-                "endDate": "",
+                "startDate": "2024-08-01",
+                "endDate": "2024-10-31",
                 "isCurrent": False,
                 "projectdescription": (
                     "– Performed EDA on the Netflix dataset using Python to uncover content trends and viewing insights.\n"
@@ -3391,8 +3413,8 @@ def _anshuman_vault_payload():
             {
                 "vault_id": str(uuid.uuid4()),
                 "projecttitle": "Movie Recommendation System",
-                "startDate": "",
-                "endDate": "",
+                "startDate": "2025-03-01",
+                "endDate": "2025-05-31",
                 "isCurrent": False,
                 "projectdescription": (
                     "– Developed a movie recommendation model using text feature engineering and cosine similarity.\n"
@@ -3407,8 +3429,8 @@ def _anshuman_vault_payload():
             {
                 "vault_id": str(uuid.uuid4()),
                 "projecttitle": "Laptop Price Prediction",
-                "startDate": "",
-                "endDate": "",
+                "startDate": "2024-06-01",
+                "endDate": "2024-08-31",
                 "isCurrent": False,
                 "projectdescription": (
                     "– Built a machine learning regression model to predict laptop prices from hardware specifications.\n"
@@ -3455,8 +3477,8 @@ def _anshuman_vault_payload():
                 "vault_id": str(uuid.uuid4()),
                 "position": "Student Coordinator, NSS",
                 "organisation": "National Service Scheme (NSS), NIT Warangal",
-                "startDate": "2024-09",
-                "endDate": "2025-04",
+                "startDate": "2024-09-01",
+                "endDate": "2025-04-01",
                 "isCurrent": False,
                 "posdescription": "– Led a team of 50+ volunteers, coordinating events and stakeholder communication for the annual NSS drive.",
             },
@@ -3464,8 +3486,8 @@ def _anshuman_vault_payload():
                 "vault_id": str(uuid.uuid4()),
                 "position": "Student Coordinator, Spring Spree",
                 "organisation": "Spring Spree (Cultural Fest), NIT Warangal",
-                "startDate": "2025-02",
-                "endDate": "2025-03",
+                "startDate": "2025-02-01",
+                "endDate": "2025-03-01",
                 "isCurrent": False,
                 "posdescription": "– Managed end-to-end event operations with the PR and Content teams at NIT Warangal.",
             },
@@ -3473,8 +3495,8 @@ def _anshuman_vault_payload():
                 "vault_id": str(uuid.uuid4()),
                 "position": "Student Coordinator, Technozion",
                 "organisation": "Technozion (Technical Fest), NIT Warangal",
-                "startDate": "2024-11",
-                "endDate": "2024-12",
+                "startDate": "2024-11-01",
+                "endDate": "2024-12-01",
                 "isCurrent": False,
                 "posdescription": "– Managed technical event operations, hospitality and content support for keynote sessions.",
             },
@@ -3708,7 +3730,7 @@ def test_step20_mongo_cold_start_and_anshuman_vault():
         put_body = put.json()
         stored = put_body["vault"]
 
-        # 3a. Strict 13-key personalDetails — Anshuman's values intact.
+        # 3a. Strict 14-key personalDetails — Anshuman's values intact.
         personal = stored["personalDetails"]
         assert set(personal.keys()) == set(PERSONAL_DETAILS_KEYS), (
             f"Step 20 failed: personalDetails keys {sorted(personal.keys())}"
@@ -3717,9 +3739,16 @@ def test_step20_mongo_cold_start_and_anshuman_vault():
             "Step 20 failed: personal name"
         )
         assert personal["phone"] == "+91-9078678052", "Step 20 failed: phone"
-        assert "alfahunt61@gmail.com" in personal["email"] and (
-            "ap23chb0b05@student.nitw.ac.in" in personal["email"]
-        ), "Step 20 failed: both emails preserved in the single email key"
+        # Phase 1 — the email pair was SPLIT across the two canonical keys:
+        # the primary mail rides `email`, the NITW student mail the optional
+        # `organisationalEmail` (each a single strict-regex-clean address).
+        assert personal["email"] == "alfahunt61@gmail.com", (
+            f"Step 20 failed: primary email key: {personal['email']!r}"
+        )
+        assert personal["organisationalEmail"] == "ap23chb0b05@student.nitw.ac.in", (
+            f"Step 20 failed: organisationalEmail key: "
+            f"{personal['organisationalEmail']!r}"
+        )
         assert personal["github"] == "https://github.com/Anshuman1606", "Step 20 failed: github"
         assert personal["linkedin"] == (
             "https://www.linkedin.com/in/anshuman-parida-184814275/"
@@ -3738,6 +3767,26 @@ def test_step20_mongo_cold_start_and_anshuman_vault():
         for section in ("education", "experiences", "projects", "responsibilities", "achievements"):
             for item in stored[section]:
                 uuid.UUID(item["vault_id"])  # raises on a malformed id
+        # Phase 1 — strict ISO storage for Projects + POR dates (the
+        # sanitize pass normalizes them; the Anshuman payload ships ISO).
+        import re as _re
+        _iso = _re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        for project in stored["projects"]:
+            assert _iso.match(project["startDate"]) and _iso.match(project["endDate"]), (
+                f"Step 20 failed: non-ISO project dates: {project['startDate']!r} / "
+                f"{project['endDate']!r}"
+            )
+        for por in stored["responsibilities"]:
+            assert _iso.match(por["startDate"]), (
+                f"Step 20 failed: non-ISO POR startDate: {por['startDate']!r}"
+            )
+            assert _iso.match(por["endDate"]) or por["endDate"] == "Present", (
+                f"Step 20 failed: non-ISO POR endDate: {por['endDate']!r}"
+            )
+        assert vault_store.validate_responsibility_dates(stored) == [], (
+            "Step 20 failed: the stored Anshuman vault trips the strict POR "
+            f"date validator: {vault_store.validate_responsibility_dates(stored)}"
+        )
         # 3c. Canonical skillstack rules — 5-tag cap + canonicalTags casing.
         by_title = {p["projecttitle"]: p for p in stored["projects"]}
         briefly = by_title["Briefly - GenAI Meeting and Video Assistant"]
@@ -3802,7 +3851,8 @@ def test_step20_mongo_cold_start_and_anshuman_vault():
     print(
         "Motor client: 20s server-selection / 15s connect defaults + env overrides + "
         "certifi tlsCAFile (TLS only) OK | retry_index_bootstrap: recover + exhaust OK | "
-        "Anshuman vault: 13-key personal + 3/1/6/5/3/8 sections + canonical skillBags OK"
+        "Anshuman vault: 14-key personal (email + organisationalEmail split) + "
+        "3/1/6/5/3/8 sections + strict ISO dates + canonical skillBags OK"
     )
 
 
@@ -4704,3 +4754,231 @@ def test_step23_provider_cascade_and_local_fallback():
 
 
 test_step23_provider_cascade_and_local_fallback()
+# ===========================================================================
+# Step 24 (Phase 1): 60-char organisation cap · the optional
+# organisationalEmail personal key · the strict ISO + mandatory POR date
+# contract (validator unit + PUT /api/vault 422) · the /create_resume →
+# /edit_resume route rename with the legacy <Navigate replace> redirect.
+# Fully offline — the Google-verify seam and the MongoDB layer are patched.
+# ===========================================================================
+def test_step24_org_cap_orgemail_por_dates_edit_resume_route():
+    import copy
+    import os
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import auth_routes
+    import auth_session
+    import vault_store
+    from auth_session import PERSONAL_DETAILS_KEYS
+    from pipeline.step6_resumeGenerator import TOP_LEVEL_KEYS, sanitize_resume_draft
+
+    print("\n===== STEP 24: ORG CAP + ORGANISEMAILEMAIL + POR DATES + /EDIT_RESUME =====")
+
+    # --- 1. 60-char organisation cap (step6 scalar limits + draft sanitize) --
+    limits = dict(step6._SCALAR_FIELD_LIMITS)
+    assert limits["currOrg"] == 60, f"Step 24 failed: currOrg cap {limits['currOrg']} != 60"
+    org_60 = "A" * 60
+    draft_ok, _w_ok, _s_ok = sanitize_resume_draft({"currOrg": org_60})
+    assert draft_ok["currOrg"] == org_60, "Step 24 failed: a 60-char org was clamped"
+    draft_over, _w_over, _s_over = sanitize_resume_draft({"currOrg": "A" * 61})
+    assert draft_over["currOrg"] == "A" * 60, "Step 24 failed: 61-char org not clamped to 60"
+
+    # --- 2. organisationalEmail — canonical key on BOTH schemas --------------
+    assert "organisationalEmail" in PERSONAL_DETAILS_KEYS, (
+        "Step 24 failed: vault personalDetails schema missing organisationalEmail"
+    )
+    assert "organisationalEmail" in TOP_LEVEL_KEYS, (
+        "Step 24 failed: draft schema missing organisationalEmail"
+    )
+    cleaned_personal = vault_store.sanitize_vault_payload({
+        "personalDetails": {
+            "email": "primary@example.com",
+            "organisationalEmail": "org@company.com",
+            "bogusKey": "must be dropped",
+        },
+    })["personalDetails"]
+    assert cleaned_personal["organisationalEmail"] == "org@company.com", (
+        "Step 24 failed: organisationalEmail not preserved by the vault sanitize"
+    )
+    assert "bogusKey" not in cleaned_personal, (
+        "Step 24 failed: strict personalDetails schema leak"
+    )
+    # Strict email regex warning: malformed non-empty value warns; a clean
+    # address (and an empty one) stays silent.
+    _d_bad, warns_bad, _g_bad = sanitize_resume_draft({"organisationalEmail": "not-an-email"})
+    assert any("organisationalEmail" in w for w in warns_bad), (
+        "Step 24 failed: no malformed-organisationalEmail warning"
+    )
+    _d_good, warns_good, _g_good = sanitize_resume_draft(
+        {"organisationalEmail": "ap23chb0b05@student.nitw.ac.in"}
+    )
+    assert not any("organisationalEmail" in w for w in warns_good), (
+        "Step 24 failed: valid organisationalEmail wrongly warned"
+    )
+
+    # --- 3. POR/Projects dates: strict ISO normalization + mandatory validator -
+    normalized = vault_store.sanitize_vault_payload({
+        "projects": [
+            {"projecttitle": "P1", "startDate": "2024-09", "endDate": "2024-11-30"},
+            {"projecttitle": "P2", "startDate": "Sep 2024", "endDate": ""},
+        ],
+        "responsibilities": [
+            {"position": "Lead", "startDate": "2024-09", "endDate": "2025-04"},
+            {"position": "Current Role", "startDate": "2024", "endDate": "", "isCurrent": True},
+        ],
+        # Education/experiences keep the store-as-entered policy (scoped rule).
+        "education": [{"organisation": "IIT", "startDate": "2023"}],
+    })
+    assert normalized["projects"][0]["startDate"] == "2024-09-01", (
+        "Step 24 failed: YYYY-MM project start not normalized"
+    )
+    assert normalized["projects"][1]["startDate"] == "2024-09-01", (
+        "Step 24 failed: 'Sep 2024' project start not normalized"
+    )
+    assert normalized["responsibilities"][0]["startDate"] == "2024-09-01" and (
+        normalized["responsibilities"][0]["endDate"] == "2025-04-01"
+    ), "Step 24 failed: POR legacy dates not normalized"
+    assert normalized["responsibilities"][1]["endDate"] == "Present", (
+        "Step 24 failed: empty end date of a current entry not bound to 'Present'"
+    )
+    assert normalized["education"][0]["startDate"] == "2023", (
+        "Step 24 failed: education dates must stay store-as-entered (scoped rule)"
+    )
+    assert vault_store.validate_responsibility_dates(normalized) == [], (
+        f"Step 24 failed: valid normalized vault rejected: "
+        f"{vault_store.validate_responsibility_dates(normalized)}"
+    )
+    # Mandatory + malformed errors; ghost entries never block.
+    date_errors = vault_store.validate_responsibility_dates({
+        "responsibilities": [
+            {"position": "Lead", "startDate": "", "endDate": ""},
+            {"position": "Bad", "startDate": "Sep 2024", "endDate": "2025-04"},
+            {},  # ghost — added but untouched; never blocks a save
+        ],
+    })
+    assert len(date_errors) == 4, f"Step 24 failed: expected 4 date errors, got {date_errors}"
+    assert any("startDate is mandatory" in e for e in date_errors), (
+        "Step 24 failed: missing blank-startDate error"
+    )
+    assert any("endDate is mandatory" in e for e in date_errors), (
+        "Step 24 failed: missing blank-endDate error"
+    )
+    assert sum(1 for e in date_errors if "strict YYYY-MM-DD" in e) == 2, (
+        "Step 24 failed: missing malformed-date errors"
+    )
+    # --- 4. PUT /api/vault enforces the contract with HTTP 422 ----------------
+    os.environ["JWT_SECRET_KEY"] = "step24-test-secret"
+    os.environ["GOOGLE_CLIENT_ID"] = "step24-test-client-id.apps.googleusercontent.com"
+    google_payload = {
+        "sub": "google-sub-step24", "email": "step24@example.com",
+        "given_name": "Step", "family_name": "TwentyFour", "name": "Step TwentyFour",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        return copy.deepcopy(fake_user) if query.get("google_sub") == fake_user["google_sub"] else None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.setdefault(uid, {})
+        doc.update(copy.deepcopy(update.get("$set", {})))
+        return MagicMock(modified_count=1)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+
+    client24 = TestClient(app)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login24 = client24.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login24.status_code == 200, f"Step 24 failed: login {login24.status_code}"
+
+        put_bad = client24.put("/api/vault", json={
+            "responsibilities": [
+                {"position": "Lead", "startDate": "", "endDate": ""},
+                {"position": "Broken", "startDate": "Sep 2024", "endDate": "garbage"},
+            ],
+        })
+        assert put_bad.status_code == 422, (
+            f"Step 24 failed: invalid POR dates must 422, got {put_bad.status_code}"
+        )
+        detail24 = put_bad.json().get("detail", "")
+        # sanitize_vault_payload normalizes/malformed-blanks the dates BEFORE
+        # the validator runs ("Sep 2024" → valid ISO; "garbage" → ""), so the
+        # HTTP-level 422 carries the MANDATORY-blank errors; the strict-format
+        # branch is the defensive backstop asserted at the unit level above.
+        assert "startDate is mandatory" in detail24 and "endDate is mandatory" in detail24, (
+            f"Step 24 failed: 422 detail lacks the field errors: {detail24!r}"
+        )
+
+        put_good = client24.put("/api/vault", json={
+            "personalDetails": {"organisationalEmail": "org@company.com"},
+            "responsibilities": [
+                {"position": "Lead", "startDate": "2024-09", "endDate": "Present", "isCurrent": True},
+            ],
+        })
+        assert put_good.status_code == 200, (
+            f"Step 24 failed: valid POR save rejected {put_good.status_code}: {put_good.text}"
+        )
+        stored24 = put_good.json()["vault"]
+        assert stored24["personalDetails"]["organisationalEmail"] == "org@company.com", (
+            "Step 24 failed: organisationalEmail lost on the HTTP round-trip"
+        )
+        assert stored24["responsibilities"][0]["startDate"] == "2024-09-01", (
+            "Step 24 failed: HTTP save did not ISO-normalize the POR start date"
+        )
+        # Ghost POR cards never block a save (completion-model ghost rule).
+        put_ghost = client24.put("/api/vault", json={"responsibilities": [{}]})
+        assert put_ghost.status_code == 200, (
+            f"Step 24 failed: ghost POR entry blocked the save: {put_ghost.status_code}"
+        )
+
+    # --- 5. /create_resume → /edit_resume route rename (frontend source) ------
+    app_jsx_path = BACKEND_ROOT.parent / "VyaparDock" / "src" / "App.jsx"
+    assert app_jsx_path.exists(), f"Step 24 failed: frontend App.jsx not found at {app_jsx_path}"
+    app_jsx = app_jsx_path.read_text(encoding="utf-8")
+    assert 'path: "/edit_resume"' in app_jsx, (
+        "Step 24 failed: canonical /edit_resume route missing from App.jsx"
+    )
+    assert 'path: "/create_resume"' not in app_jsx, (
+        "Step 24 failed: legacy /create_resume is still the canonical route"
+    )
+    assert "'/create_resume/*'" in app_jsx and "canonicalPrefix='/edit_resume'" in app_jsx, (
+        "Step 24 failed: the /create_resume legacy redirect is missing"
+    )
+    assert "<Navigate to={`${canonicalPrefix}${subPath}`} replace" in app_jsx, (
+        "Step 24 failed: the legacy redirect is not a <Navigate replace>"
+    )
+
+    print(
+        "Org cap: currOrg 60 (clamp exact) OK | organisationalEmail: 14-key vault + "
+        "20-key draft + strict email warning OK | POR dates: ISO normalization + "
+        "mandatory validator + HTTP 422/200 + ghost-skip OK | /edit_resume canonical "
+        "route + <Navigate replace> legacy redirect OK"
+    )
+
+
+test_step24_org_cap_orgemail_por_dates_edit_resume_route()

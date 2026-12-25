@@ -1,9 +1,10 @@
 """Pydantic models for the Subphase 2B Auth + Master Profile Vault API.
 
 The vault payload is deliberately aligned 1:1 with the frontend
-``create_resume`` JSON schema (the exact 13 ``personalDetails`` keys and the
-per-section item keys enforced by ``pipeline/step6_resumeGenerator.py``), so
-a stored vault document can seed the builder with zero translation.
+``edit_resume`` (formerly ``create_resume``) JSON schema — the exact 14
+``personalDetails`` keys (Phase 1 added the optional ``organisationalEmail``)
+and the per-section item keys enforced by ``pipeline/step6_resumeGenerator.py``
+— so a stored vault document can seed the builder with zero translation.
 """
 
 from __future__ import annotations
@@ -91,7 +92,7 @@ class ProjectIngestRequest(BaseModel):
     (live / public Google-Drive proof-of-work link) and ``sourceNotes`` (the
     raw README/notes text fed to Garud). Fully backward-compatible: legacy
     entries default to ``projectType="technical"`` with empty strings, and the
-    step6 draft schema (``/generate-resume-draft``, /create_resume,
+    step6 draft schema (``/generate-resume-draft``, /edit_resume,
     /quick_craft, /karman_o_meter) is untouched.
     """
 
@@ -218,7 +219,7 @@ class QuickCraftAutoSelectResponse(BaseModel):
 # backward-compatible alias (legacy callers + the /vault Enhance button);
 # positionsOfResponsibility/achievements accept enhance_oneliner ONLY. The
 # education + skills sections were REMOVED from the surface (their AI refine
-# buttons are gone from /create_resume) — any request naming them is rejected
+# buttons are gone from /edit_resume) — any request naming them is rejected
 # with HTTP 422 by the Literal validators below.
 # ---------------------------------------------------------------------------
 
@@ -338,7 +339,7 @@ class SavedResumeItem(BaseModel):
     )
     data: Dict[str, Any] = Field(
         default_factory=dict,
-        description="The isolated canonical create_resume JSON payload (19-key draft, imageUrl included when present).",
+        description="The isolated canonical create_resume JSON payload (20-key draft, imageUrl included when present).",
     )
     createdAt: str = Field(default="", description="ISO-8601 UTC creation timestamp.")
     profileImage: str = Field(default="", description="The saved header photo/logo data URL ('' when none).")

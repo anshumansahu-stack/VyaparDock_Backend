@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-12-24
+
+### Changed — Phase 1: 60-char organisation cap · organisationalEmail · strict POR date contract
+
+- `auth_session.py`: `PERSONAL_DETAILS_KEYS` grew 13 → 14 — the new OPTIONAL `organisationalEmail` (strict email regex on the frontend; stored as entered, never required) slots in directly after `email`. The first-login Google baseline and the completion model (`filled / 14`) pick the key up automatically.
+- `pipeline/step6_resumeGenerator.py`: `TOP_LEVEL_KEYS` grew 19 → 20 (`organisationalEmail` after `email`); `_SCALAR_FIELD_LIMITS` raised `currOrg` 40 → 60 and added `("organisationalEmail", 100)`; `sanitize_resume_draft` now warns when a non-empty `organisationalEmail` fails the strict email regex (empty stays silent); `RESUME_DRAFT_JSON_SCHEMA` + the draft/refinement prompts document the 20th key.
+- `vault_store.py`: **strict ISO date storage** for the Projects + Positions of Responsibility `startDate`/`endDate` — every sanitize pass normalizes legacy strings via the step6 `_normalize_date` rules (`"2024-09"` → `"2024-09-01"`, `"Sep 2024"` → `"2024-09-01"`, `"2023"` → `"2023-01-01"`, invalid NON-EMPTY → `""`, empty end of a CURRENT entry → `"Present"`; the Garud default-date rule is NEVER applied — a vault must not fabricate dates). Education/experiences keep the store-as-entered policy. New `validate_responsibility_dates(vault)`: every CONTENT-CARRYING POR entry must carry a non-empty strict-ISO `startDate` and a non-empty strict-ISO `endDate` (or `"Present"`) unless `isCurrent`; ghost entries never block.
+- `vault_routes.py`: `PUT /api/vault` enforces the POR date contract — `validate_responsibility_dates` violations answer **HTTP 422** with the exact field-path errors (sanitize normalizes first, so the 422 carries the mandatory-blank errors; the strict-format branch is the defensive backstop).
+- `auth_vault_schemas.py`: docstrings aligned — 14-key personalDetails, 20-key draft payload, `/edit_resume` route references (the Phase 1 frontend rename of `/create_resume`; the legacy path keeps resolving via a `<Navigate replace>` redirect).
+- `pipeline/test.py`:
+  • Steps 11/15/16/18 updated for the 14-key schema (dynamic completion math; POR fixtures now carry mandatory ISO dates) — Steps 11/15/16/18/20 all pass unchanged otherwise.
+  • `_anshuman_vault_payload()` mirrors the Phase 1 `vaultAnshumanLoader.js` byte-for-byte: the email pair SPLIT (`email` = `alfahunt61@gmail.com`, `organisationalEmail` = `ap23chb0b05@student.nitw.ac.in`) and every Education/Experience/Project/POR date in strict ISO (house -01 convention; inferred school start years; documented demo-seed project timelines).
+  • Step 20 assertions updated: the email/organisationalEmail split, strict-ISO stored Project/POR dates, and `validate_responsibility_dates(stored) == []`.
+  • **NEW Step 24** (`test_step24_org_cap_orgemail_por_dates_edit_resume_route`): 60-char `currOrg` clamp (exact at 60, clamped at 61) · `organisationalEmail` on both schemas + vault round-trip + strict email warning · POR ISO normalization + mandatory validator unit errors (blank/malformed/ghost-skip) · `PUT /api/vault` 422-on-invalid / 200-on-valid / ghost-skip over HTTP (mocked motor DB + mocked Google seam) · the frontend `App.jsx` `/edit_resume` canonical route + `<Navigate replace>` legacy `/create_resume` redirect (source-level assertion).
+
+### Verification
+
+- `pipeline/test.py` Steps 1–24 → **exit 0** in `vyapardock_env` (OpenBLAS single-thread env for the scikit-learn steps).
+- Frontend counterpart: `npm run build` exit 0 · `npx eslint` on all 19 modified/created files exit 0 (see the VyaparDock CHANGELOG).
+
 ## 2026-12-01
 
 ### Changed

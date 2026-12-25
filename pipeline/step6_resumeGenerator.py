@@ -8,7 +8,7 @@ target job description to an NVIDIA NIM model
 ``google/gemma-3-12b-it`` on upstream errors) through the
 OpenAI-compatible chat completions endpoint, then runs a deterministic Python
 post-sanitizer (:func:`sanitize_resume_draft`) that guarantees the returned
-JSON matches the frontend ``Create_Resume`` form schema exactly: all 19
+JSON matches the frontend ``Create_Resume`` form schema exactly: all 20
 top-level keys present, exact casing, zero ``None``/``null`` values,
 normalized dates, ``\\n– `` bullet separators, capped skill stacks, and
 non-empty ``skillList`` arrays.
@@ -172,6 +172,7 @@ TOP_LEVEL_KEYS: Tuple[str, ...] = (
     "phone",
     "altphone",
     "email",
+    "organisationalEmail",
     "github",
     "linkedin",
     "city",
@@ -185,7 +186,10 @@ TOP_LEVEL_KEYS: Tuple[str, ...] = (
     "responsibilities",
     "achievementsandcertifications",
 )
-"""The exact 19 top-level keys of the frontend Create_Resume draft schema."""
+"""The exact 20 top-level keys of the frontend Create_Resume draft schema.
+
+Phase 1 added the OPTIONAL ``organisationalEmail`` personal key (strict email
+regex warning when malformed; never required — an empty value stays "")."""
 
 REQUIRED_PERSONAL_FIELDS: Tuple[str, ...] = (
     "firstname",
@@ -628,10 +632,13 @@ _SCALAR_FIELD_LIMITS: Tuple[Tuple[str, int], ...] = (
     ("firstname", 50),
     ("lastname", 40),
     ("currRole", 100),
-    ("currOrg", 40),
+    # Phase 1 — the organisation cap was raised 40 → 60 characters (the
+    # frontend PersonalDetails validator + /vault form mirror the same 60).
+    ("currOrg", 60),
     ("phone", 20),
     ("altphone", 20),
     ("email", 100),
+    ("organisationalEmail", 100),
     ("github", 200),
     ("linkedin", 200),
     ("city", 40),
@@ -768,7 +775,7 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
 
     Guarantees:
 
-    - all 19 top-level keys of :data:`TOP_LEVEL_KEYS` exist, in order, with exact
+    - all 20 top-level keys of :data:`TOP_LEVEL_KEYS` exist, in order, with exact
       casing and zero ``None``/``null`` values (missing values become ``""`` or ``[]``);
     - dates are ``YYYY-MM-DD`` or ``"Present"`` (``YYYY-MM`` becomes ``YYYY-MM-01``,
       month names and year-only values are expanded, invalid values fall back to
@@ -833,7 +840,7 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         source.get("suggested_skill_groups"), legacy_staged, cv_skill_keys
     )
 
-    # Re-order/trim to exactly the 19 contract keys (defensive; unknown extras are dropped).
+    # Re-order/trim to exactly the 20 contract keys (defensive; unknown extras are dropped).
     draft = {key: draft.get(key) for key in TOP_LEVEL_KEYS}
 
     if draft["phone"] and not _PHONE_RE.match(draft["phone"]):
@@ -843,6 +850,12 @@ def sanitize_resume_draft(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         )
     if draft["email"] and not _EMAIL_RE.match(draft["email"]):
         warnings.append("'email' does not look like a valid email address; please correct it manually.")
+    # Phase 1 — the OPTIONAL organisational email gets the same strict check
+    # (empty stays silent; a malformed non-empty value warns).
+    if draft["organisationalEmail"] and not _EMAIL_RE.match(draft["organisationalEmail"]):
+        warnings.append(
+            "'organisationalEmail' does not look like a valid email address; please correct it manually."
+        )
     for field in REQUIRED_PERSONAL_FIELDS:
         if not draft[field]:
             warnings.append(
@@ -911,11 +924,12 @@ def _compact_prompt(text: str) -> str:
 
 RESUME_DRAFT_JSON_SCHEMA = """
 You must respond with a single JSON object (and nothing else) that uses EXACTLY
-these 19 top-level keys with this exact casing:
+these 20 top-level keys with this exact casing:
 
 {
   "firstname": string, "lastname": string, "currRole": string, "currOrg": string,
-  "phone": string, "altphone": string, "email": string, "github": string,
+  "phone": string, "altphone": string, "email": string,
+  "organisationalEmail": string, "github": string,
   "linkedin": string, "city": string, "state": string, "country": string,
   "postalcode": string,
   "education": [
@@ -1024,8 +1038,10 @@ def _build_initial_user_prompt(request: ResumeDraftRequest) -> str:
         f"MISSING SKILLS (in the JD but not in the resume): {missing}\n\n"
         f"RESUME TEXT (the only source of truth for facts):\n{resume_text}\n\n"
         "TASK: Build the initial resume draft JSON exactly per the schema in the system prompt.\n"
-        "- Extract firstname, lastname, phone, altphone, email, github, linkedin, city, state, "
-        "country and postalcode strictly from the resume text.\n"
+        "- Extract firstname, lastname, phone, altphone, email, organisationalEmail, github, "
+        "linkedin, city, state, country and postalcode strictly from the resume text "
+        "(organisationalEmail is the candidate's organisation/institution email when present; "
+        "otherwise \"\").\n"
         "- currRole: the target job title when provided, otherwise the candidate's latest role.\n"
         '- currOrg: the candidate\'s current organisation/university, or "Open to Opportunities" '
         "when not currently employed.\n"
@@ -1063,7 +1079,7 @@ def _build_refinement_user_prompt(request: ResumeDraftRequest) -> str:
         f"{current}\n\n"
         f"JOB DESCRIPTION:\n{jd}\n\n"
         f"{background}\n\n"
-        "TASK: Return the FULL updated draft JSON (all 19 keys) with the instruction applied "
+        "TASK: Return the FULL updated draft JSON (all 20 keys) with the instruction applied "
         "surgically to the current draft. Do not remove or change fields, skills or bullets "
         "unless the instruction requires it, and never introduce facts that are not supported "
         f"by the current draft or the resume text (tag genuinely inferred claims with {VERIFY_TAG})."

@@ -61,7 +61,7 @@ VyaparDock_Backend/
     │                           #   Indian jobs, on-demand lazy TTL job_search_cache
     │                           #   (SANDHAAN_CACHE_TTL_SECONDS, 900–3600s clamp),
     │                           #   spam/dedupe pruner, Karman job scorer, search pipeline
-    ├── test.py                 # Sequential Steps 1–23 test suite (run in vyapardock_env)
+    ├── test.py                 # Sequential Steps 1–24 test suite (run in vyapardock_env)
     ├── skillWords/
     │   ├── canonicalTags.json  # Canonical lowercase-key → industry-casing dictionary
     │   ├── taxonomy.json       # Skill taxonomy
@@ -78,7 +78,7 @@ VyaparDock_Backend/
 .\vyapardock_env\Scripts\Activate.ps1   # or activate however you prefer
 uvicorn main:app --reload                # http://localhost:8000/docs
 
-# tests (Steps 1–23, fully offline — fake motor DB + mocked NIM/Google seams)
+# tests (Steps 1–24, fully offline — fake motor DB + mocked NIM/Google seams)
 .\vyapardock_env\Scripts\python.exe pipeline\test.py
 .\vyapardock_env\Scripts\python.exe test_api.py
 ```
@@ -121,7 +121,7 @@ uvicorn main:app --reload                # http://localhost:8000/docs
 - `POST /analyse` · `/karman_o_meter` · `/api/karman_o_meter` — resume-vs-JD analysis
 - `POST /generate-resume-draft` (+ `/api/` alias) — grounded AI resume draft/refinement
 - `POST /api/auth/google` · `GET /api/auth/me` · `POST /api/auth/logout`
-- `GET/PUT /api/vault` — Master Profile Vault (PUT auto-extracts hidden `skillBags`; GET adds the read-only `profileSkills`)
+- `GET/PUT /api/vault` — Master Profile Vault (PUT auto-extracts hidden `skillBags`; GET adds the read-only `profileSkills`. Phase 1: the 14-key `personalDetails` schema adds the optional `organisationalEmail`; Projects/POR `startDate`/`endDate` are stored in strict ISO `YYYY-MM-DD`; `PUT` enforces the mandatory POR date contract — a blank/malformed date on a content-carrying entry answers **422** with field-path errors)
 - `POST /api/vault/resumes` · `PUT / PATCH / DELETE /api/vault/resumes/{resumeId}` — **atomic file-like saved resume units** (create a new `resumeId` unit with a clean 409 on the 10-slot cap / overwrite a unit IN PLACE / rename its title / delete exactly one unit — profile sections and sibling units untouched; `label`/`resumeData` legacy aliases preserved on reads; the legacy `artifacts/resume` endpoints stay live)
 - `POST /api/vault/projects/ingest` · `POST /api/vault/quickcraft/auto-select` — the auto-select answer is **200 OK + `fallbackUsed: true` + `fallbackReason`** (deterministic local matcher) when every AI gateway is exhausted, never a dead-end 502; generative endpoints (draft/ingest/refine) return a clean **503** "AI gateway temporarily overloaded on this network. Please retry in a few seconds." on total gateway exhaustion
 - `POST /api/vault/artifacts/jd|resume|cover-letter` · `DELETE /api/vault/artifacts/{bucket}/{id}`
