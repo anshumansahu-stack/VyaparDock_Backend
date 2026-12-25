@@ -83,7 +83,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from fastapi import HTTPException
 
@@ -420,22 +420,61 @@ def build_first_login_vault(google_payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# FINAL v2 — Master Vault 10-slot artifact buckets
-# (savedJDs / savedResumes / savedCoverLetters — newest-first, max 10 each)
+# Phase 3 — parameterized Master Vault artifact storage limits
+# (savedResumes / savedJDs / savedCoverLetters / savedJobs)
 # ---------------------------------------------------------------------------
 # Additive and fully orthogonal to the 7-section User Info contract: the
 # completion math, sanitize_vault_payload's output and every create_resume
-# consumer are untouched. Every write path enforces the deterministic [:10]
-# FIFO cap; identical JD text bumps the existing entry (stable id) instead of
-# duplicating it.
+# consumer are untouched. The old hardcoded 10-slot cap is now a PER-USER
+# ``maxStorageLimit``: the vault document may carry ``maxStorageLimit`` (set
+# out-of-band for future premium tiers; the strict PUT /api/vault contract
+# never accepts it from the client — put_vault PRESERVES the stored value).
+# Resolution clamps into [1, MAX_VAULT_STORAGE]; missing/malformed values fall
+# back to the 10-slot DEFAULT_STORAGE_LIMIT. Every bucket honours the resolved
+# per-user limit; identical JD text still bumps the existing entry (stable id).
 
-ARTIFACT_MAX_ITEMS = 10
+DEFAULT_STORAGE_LIMIT = 10
+# Hard system ceiling — no user (premium or otherwise) can exceed it.
+MAX_VAULT_STORAGE = 20
+# Backward-compatible alias of the default (legacy imports/tests).
+ARTIFACT_MAX_ITEMS = DEFAULT_STORAGE_LIMIT
+# The four artifact buckets (sanitization order = bucket list order).
+STORAGE_BUCKET_KEYS: Tuple[str, ...] = (
+    "savedResumes",
+    "savedJDs",
+    "savedCoverLetters",
+    "savedJobs",
+)
 JD_TEXT_MAX_LEN = 20000
 COVER_LETTER_CONTENT_MAX_LEN = 20000
 JD_TITLE_MAX_LEN = 200
 JD_COMPANY_MAX_LEN = 120
+JOB_FIELD_MAX_LEN = 300
 RESUME_LABEL_MAX_LEN = 120
 ARTIFACT_TIMESTAMP_MAX_LEN = 40
+
+
+def resolve_storage_limit(source: Any) -> int:
+    """Resolve a user's per-bucket artifact slot cap.
+
+    Reads ``maxStorageLimit`` from a vault document (or any dict carrying the
+    key); missing / non-integer / non-positive values fall back to
+    :data:`DEFAULT_STORAGE_LIMIT` and everything is clamped into
+    ``[1, MAX_VAULT_STORAGE]`` — the hard premium-tier ceiling.
+    """
+    raw = source.get("maxStorageLimit") if isinstance(source, dict) else None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_STORAGE_LIMIT
+    return max(1, min(value, MAX_VAULT_STORAGE))
+
+
+def _storage_cap(limit: Any) -> int:
+    """Resolve an explicit cap argument for bucket writes (None → default 10)."""
+    if limit is None:
+        return DEFAULT_STORAGE_LIMIT
+    return resolve_storage_limit({"maxStorageLimit": limit})
 # Purification — the atomic resume unit's profileImage is a base64 data URL
 # (the header photo/logo), so it gets a generous clamp instead of the text
 # field sizes above.
@@ -519,9 +558,13 @@ def normalize_saved_resume_item(item: Any) -> Dict[str, Any]:
 
 
 def sanitize_artifact_buckets(
-    raw: Any, *, aliases: bool = True
+    raw: Any, *, aliases: bool = True, limit: Any = None
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Normalize the three artifact buckets — deterministic [:10] FIFO cap.
+    """Normalize the four artifact buckets — per-user ``[:limit]`` FIFO cap.
+
+    Phase 3 — ``limit`` is the resolved per-user ``maxStorageLimit``
+    (:func:`resolve_storage_limit`); omitted → :data:`DEFAULT_STORAGE_LIMIT`
+    (10). Hard ceiling :data:`MAX_VAULT_STORAGE` (20) via resolution.
 
     Every bucket is newest-first; non-dict items are dropped; ids are
     validated/minted; text fields are clamped; ``resumeData``/``data`` must
@@ -537,12 +580,13 @@ def sanitize_artifact_buckets(
     """
     if not isinstance(raw, dict):
         raw = {}
+    cap = resolve_storage_limit({"maxStorageLimit": limit}) if limit is not None else DEFAULT_STORAGE_LIMIT
 
     def bucket_items(key: str) -> List[Dict[str, Any]]:
         items = raw.get(key)
         if not isinstance(items, list):
             return []
-        return [item for item in items if isinstance(item, dict)][:ARTIFACT_MAX_ITEMS]
+        return [item for item in items if isinstance(item, dict)][:cap]
 
     savedJDs: List[Dict[str, Any]] = []
     for item in bucket_items("savedJDs"):
@@ -589,10 +633,28 @@ def sanitize_artifact_buckets(
             }
         )
 
+    # Phase 3 — the savedJobs bucket (Sandhaan one-click job saves).
+    savedJobs: List[Dict[str, Any]] = []
+    for item in bucket_items("savedJobs"):
+        savedJobs.append(
+            {
+                "id": _clean_artifact_id(item.get("id")),
+                "title": _clean_text(item.get("title"), JD_TITLE_MAX_LEN),
+                "company": _clean_text(item.get("company"), JD_COMPANY_MAX_LEN),
+                "location": _clean_text(item.get("location"), JD_COMPANY_MAX_LEN),
+                "url": _clean_text(item.get("url"), 600),
+                "source": _clean_text(item.get("source"), 60),
+                "salary": _clean_text(item.get("salary"), JOB_FIELD_MAX_LEN),
+                "text": _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
+                "updatedAt": _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
+            }
+        )
+
     return {
         "savedJDs": savedJDs,
         "savedResumes": savedResumes,
         "savedCoverLetters": savedCoverLetters,
+        "savedJobs": savedJobs,
     }
 
 
@@ -625,15 +687,21 @@ def _normalize_jd_text(text: Any) -> str:
 
 
 def upsert_saved_jd(
-    existing: Any, text: Any, title: str = "", company: str = ""
+    existing: Any,
+    text: Any,
+    title: str = "",
+    company: str = "",
+    limit: Any = None,
 ) -> List[Dict[str, Any]]:
     """Dedup + bump-to-top + FIFO cap for the savedJDs bucket.
 
     Identical normalized JD text bumps the EXISTING entry (stable id) to the
     front — refreshing title/company only when newly provided; anything else
     inserts a fresh entry (new UUID) at the front. The result is deterministically
-    truncated to ``ARTIFACT_MAX_ITEMS`` (oldest dropped).
+    truncated to the per-user ``limit`` (``maxStorageLimit``; default 10 —
+    oldest dropped).
     """
+    cap = _storage_cap(limit)
     items = [item for item in (existing or []) if isinstance(item, dict)]
     cleaned_text = _clean_text(text, JD_TEXT_MAX_LEN)
     normalized = _normalize_jd_text(cleaned_text)
@@ -648,7 +716,7 @@ def upsert_saved_jd(
                     "text": cleaned_text,
                     "updatedAt": _artifact_timestamp(),
                 }
-                return [bumped] + items[: ARTIFACT_MAX_ITEMS - 1]
+                return [bumped] + items[: cap - 1]
     fresh = {
         "id": str(uuid.uuid4()),
         "title": _clean_text(title, JD_TITLE_MAX_LEN),
@@ -656,7 +724,7 @@ def upsert_saved_jd(
         "text": cleaned_text,
         "updatedAt": _artifact_timestamp(),
     }
-    return [fresh] + items[: ARTIFACT_MAX_ITEMS - 1]
+    return [fresh] + items[: cap - 1]
 
 
 def upsert_saved_resume(
@@ -665,16 +733,19 @@ def upsert_saved_resume(
     template: Any,
     resume_data: Any,
     item_id: str = "",
+    limit: Any = None,
 ) -> List[Dict[str, Any]]:
-    """Save-or-update for the savedResumes bucket (newest-first, FIFO cap 10).
+    """Save-or-update for the savedResumes bucket (newest-first, FIFO cap).
 
     Match order: an explicit ``item_id`` (stable in-place update target), else
     a case-insensitive ``label`` match — re-saving the same label refreshes the
     snapshot (new template/resumeData/updatedAt) instead of duplicating it.
     Matched entries keep their id and move to the front; fresh entries get a
     new UUID. ``resume_data`` must be a dict (non-dict → {}). An omitted label
-    falls back to a deterministic minute-precision timestamp label.
+    falls back to a deterministic minute-precision timestamp label. Phase 3 —
+    the FIFO cap is the per-user ``limit`` (``maxStorageLimit``; default 10).
     """
+    cap = _storage_cap(limit)
     items = [item for item in (existing or []) if isinstance(item, dict)]
     now = _artifact_timestamp()
     clean_label = _clean_text(label, RESUME_LABEL_MAX_LEN) or (
@@ -695,7 +766,7 @@ def upsert_saved_resume(
                     "resumeData": data,
                     "updatedAt": now,
                 }
-                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+                return [updated] + items[: cap - 1]
     else:
         label_key = clean_label.lower()
         for index, item in enumerate(items):
@@ -708,7 +779,7 @@ def upsert_saved_resume(
                     "resumeData": data,
                     "updatedAt": now,
                 }
-                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+                return [updated] + items[: cap - 1]
 
     fresh = {
         "id": str(uuid.uuid4()),
@@ -717,7 +788,7 @@ def upsert_saved_resume(
         "resumeData": data,
         "updatedAt": now,
     }
-    return [fresh] + items[: ARTIFACT_MAX_ITEMS - 1]
+    return [fresh] + items[: cap - 1]
 
 
 def upsert_saved_cover_letter(
@@ -727,13 +798,16 @@ def upsert_saved_cover_letter(
     role: Any,
     content: Any,
     item_id: str = "",
+    limit: Any = None,
 ) -> List[Dict[str, Any]]:
-    """Save-or-update for the savedCoverLetters bucket (newest-first, FIFO cap 10).
+    """Save-or-update for the savedCoverLetters bucket (newest-first, FIFO cap).
 
     Match order: an explicit ``item_id``, else a case-insensitive
     title+company+role triple. The frontend UI is "Under Construction —
-    Coming Soon" while the schema + endpoints are already live.
+    Coming Soon" while the schema + endpoints are already live. Phase 3 —
+    the FIFO cap is the per-user ``limit`` (``maxStorageLimit``; default 10).
     """
+    cap = _storage_cap(limit)
     items = [item for item in (existing or []) if isinstance(item, dict)]
     now = _artifact_timestamp()
     clean_title = _clean_text(title, JD_TITLE_MAX_LEN)
@@ -754,7 +828,7 @@ def upsert_saved_cover_letter(
                     "content": clean_content,
                     "updatedAt": now,
                 }
-                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+                return [updated] + items[: cap - 1]
     else:
         identity = (clean_title.lower(), clean_company.lower(), clean_role.lower())
         for index, item in enumerate(items):
@@ -773,7 +847,7 @@ def upsert_saved_cover_letter(
                     "content": clean_content,
                     "updatedAt": now,
                 }
-                return [updated] + items[: ARTIFACT_MAX_ITEMS - 1]
+                return [updated] + items[: cap - 1]
 
     fresh = {
         "id": str(uuid.uuid4()),
@@ -783,7 +857,7 @@ def upsert_saved_cover_letter(
         "content": clean_content,
         "updatedAt": now,
     }
-    return [fresh] + items[: ARTIFACT_MAX_ITEMS - 1]
+    return [fresh] + items[: cap - 1]
 
 
 def delete_artifact_item(existing: Any, item_id: Any) -> Tuple[List[Dict[str, Any]], bool]:
@@ -808,6 +882,24 @@ def delete_artifact_item(existing: Any, item_id: Any) -> Tuple[List[Dict[str, An
 # touched (the routes persist via the surgical write_artifact_buckets $set).
 
 
+def _existing_resume_titles(items: List[Dict[str, Any]], *, exclude_id: str = "") -> Set[str]:
+    """Case-insensitive ``title.trim().toLowerCase()`` set of the bucket's names.
+
+    Phase 3 unique-save-names contract — the EXACT normalization key the task
+    prescribes (``title.trim().toLowerCase()``). ``exclude_id`` skips the unit
+    being renamed (renaming to its own current name is a no-op, not a clash).
+    """
+    taken: Set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if exclude_id and str(item.get("id")) == exclude_id:
+            continue
+        name = _clean_text(item.get("title") or item.get("label"), RESUME_LABEL_MAX_LEN)
+        taken.add(name.strip().lower())
+    return taken
+
+
 def create_resume_unit(
     existing: Any,
     *,
@@ -816,27 +908,58 @@ def create_resume_unit(
     template: Any = "classic",
     profileImage: Any = "",
     sectionOrder: Any = None,
+    limit: Any = None,
 ) -> List[Dict[str, Any]]:
     """Create ONE new atomic resume unit at the FRONT of the bucket.
 
     A fresh resumeId UUID is assigned; an omitted title falls back to the
     deterministic minute-precision timestamp label (the legacy house rule).
-    The 10-slot cap is enforced CLEANLY — a full bucket raises HTTP 409 with
-    an actionable message instead of silently evicting the oldest file.
+    The per-user ``limit`` cap (``maxStorageLimit``; default 10, hard ceiling
+    20) is enforced CLEANLY — a full bucket raises HTTP 409 with an actionable
+    message instead of silently evicting the oldest file ("Save Resume to
+    Vault" in-place PUTs stay allowed at the cap).
+
+    Phase 3 — save names are CASE-INSENSITIVELY UNIQUE: an explicit title that
+    collides with an existing unit (``title.trim().toLowerCase()``) raises HTTP
+    409 with a clear warning; auto-minted timestamp names that collide get a
+    deterministic " · 2" / " · 3" suffix (never a rejection — the user did not
+    choose the name).
     """
+    cap = _storage_cap(limit)
     items = [item for item in (existing or []) if isinstance(item, dict)]
-    if len(items) >= ARTIFACT_MAX_ITEMS:
+    if len(items) >= cap:
         raise HTTPException(
             status_code=409,
             detail=(
-                f"Vault Resume Storage is full ({ARTIFACT_MAX_ITEMS}/{ARTIFACT_MAX_ITEMS}) — "
-                "delete a saved resume first, or save over an existing one."
+                f"Vault Resume Storage is full ({cap}/{cap}) — "
+                "delete a saved resume first, or use 'Save Resume to Vault' "
+                "to overwrite your open file in place."
             ),
         )
     now = _artifact_timestamp()
-    clean_title = _clean_text(title, RESUME_LABEL_MAX_LEN) or (
-        f"Resume · {now[:16].replace('T', ' ')}"
-    )
+    taken = _existing_resume_titles(items)
+    clean_title = _clean_text(title, RESUME_LABEL_MAX_LEN).strip()
+    if clean_title:
+        if clean_title.lower() in taken:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A saved resume named '{clean_title}' already exists — "
+                    "save names must be unique (case-insensitive). Pick a "
+                    "different name, or open the existing file and use "
+                    "'Save Resume to Vault'."
+                ),
+            )
+    else:
+        clean_title = f"Resume · {now[:16].replace('T', ' ')}"
+        # Auto-minted collision (two saves in the same minute) — deterministic
+        # suffix instead of a rejection.
+        suffix = 2
+        candidate = clean_title
+        while candidate.lower() in taken:
+            candidate = f"{clean_title} · {suffix}"
+            suffix += 1
+        clean_title = candidate
     unit = {
         "id": str(uuid.uuid4()),
         "title": clean_title,
@@ -894,12 +1017,25 @@ def rename_resume_unit(
     Only ``title`` changes; ``updatedAt`` stays untouched (a rename is not a
     content change). Legacy items are migrated to the unit shape on rename
     (normalize first), keeping their resumeId, payload and timestamps.
+
+    Phase 3 — unique save names: a new name colliding with ANOTHER unit
+    (``title.trim().toLowerCase()``) raises HTTP 409 with a clear warning;
+    renaming to the unit's own current name is an allowed no-op.
     """
     items = [dict(item) for item in (existing or []) if isinstance(item, dict)]
     target = str(resume_id or "").strip()
     clean_title = _clean_text(title, RESUME_LABEL_MAX_LEN)
     if not clean_title:
         raise HTTPException(status_code=400, detail="title is required — nothing to rename to.")
+    taken = _existing_resume_titles(items, exclude_id=target)
+    if clean_title.strip().lower() in taken:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Another saved resume is already named '{clean_title.strip()}' — "
+                "save names must be unique (case-insensitive)."
+            ),
+        )
     for index, item in enumerate(items):
         if str(item.get("id")) == target:
             unit = normalize_saved_resume_item(item)
@@ -909,25 +1045,50 @@ def rename_resume_unit(
     return items, False
 
 
-async def read_artifact_buckets(user_id: str) -> Dict[str, List[Dict[str, Any]]]:
-    """Current normalized artifact buckets for a user (empty when no document)."""
+async def read_storage(
+    user_id: str,
+) -> Tuple[Dict[str, List[Dict[str, Any]]], int]:
+    """Phase 3 — current normalized artifact buckets + the resolved per-user
+    ``maxStorageLimit`` for a user (one document read; empty buckets when no
+    document exists, default limit 10).
+
+    Every artifact route reads through this helper so the SAME per-user cap
+    drives bucket truncation, 409-on-full rejections and the capacity badge
+    served by GET /api/vault.
+    """
     database = _require_database()
     doc = await database.master_vault.find_one({"user_id": user_id}, {"_id": 0})
-    return sanitize_artifact_buckets(doc or {})
+    doc = doc or {}
+    limit = resolve_storage_limit(doc)
+    return sanitize_artifact_buckets(doc, limit=limit), limit
+
+
+async def read_artifact_buckets(user_id: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Current normalized artifact buckets for a user (empty when no document).
+
+    Thin backward-compatible wrapper over :func:`read_storage` (default
+    10-slot cap when the document carries no ``maxStorageLimit``).
+    """
+    buckets, _limit = await read_storage(user_id)
+    return buckets
 
 
 async def write_artifact_buckets(
-    user_id: str, buckets: Dict[str, List[Dict[str, Any]]]
+    user_id: str,
+    buckets: Dict[str, List[Dict[str, Any]]],
+    limit: Any = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """$set the three artifact buckets (+ updated_at) and return them normalized.
+    """$set the four artifact buckets (+ updated_at) and return them normalized.
 
     Surgical update — the 7 User Info sections are NEVER touched by an
     artifact write, and an upsert-created document still carries ``user_id``.
+    Phase 3 — ``limit`` is the resolved per-user cap passed through to the
+    sanitizer (omitted → the 10-slot default).
     """
     database = _require_database()
     # Purification — persist the STRICT storage shapes (no legacy alias
     # duplication of the resume payload); API reads re-add the aliases.
-    normalized = sanitize_artifact_buckets(buckets, aliases=False)
+    normalized = sanitize_artifact_buckets(buckets, aliases=False, limit=limit)
     await database.master_vault.update_one(
         {"user_id": user_id},
         {
@@ -940,6 +1101,158 @@ async def write_artifact_buckets(
         upsert=True,
     )
     return normalized
+
+
+def alias_resume_items(items: Any) -> List[Dict[str, Any]]:
+    """Phase 3 — re-add the legacy ``label``/``resumeData`` mirrors for API reads.
+
+    ``write_artifact_buckets`` persists the STRICT unit shape; unit-route
+    responses must serve the SAME alias shape as GET /api/vault so the
+    frontend's optimistic list updates never blank sibling thumbnails (the
+    Phase 3 "delete wiped my resumes" regression — ``resumeData``/``label``
+    ARE the payload/title keys the storage cards read).
+    """
+    return sanitize_artifact_buckets(
+        {"savedResumes": items if isinstance(items, list) else []}
+    )["savedResumes"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — atomic single-item deletes ($pull), job saves + bulk clears
+# ---------------------------------------------------------------------------
+# The single-resume delete is a SURGICAL MongoDB $pull — ONE update statement
+# that removes exactly the matching array element; there is NO read-modify-write
+# round trip, so a concurrent save can never be clobbered and sibling resumes
+# are structurally untouched. The bulk clears $set exactly ONE bucket to []
+# (profile sections + the other three buckets are never touched).
+
+
+async def pull_resume_unit(user_id: str, resume_id: Any) -> bool:
+    """Atomic ``$pull`` delete of ONE saved resume unit — True when removed.
+
+    ``$pull: {"savedResumes": {"id": resumeId}}`` removes ONLY the element
+    whose ``id`` matches (the resumeId); every sibling unit, the 7 profile
+    sections and the other buckets are structurally untouched. ``modified_count``
+    distinguishes a real removal from a no-match (the route maps no-match → 404).
+    """
+    database = _require_database()
+    target = str(resume_id or "").strip()
+    if not target:
+        return False
+    result = await database.master_vault.update_one(
+        {"user_id": user_id},
+        {"$pull": {"savedResumes": {"id": target}}},
+    )
+    return bool(getattr(result, "modified_count", 0))
+
+
+async def pull_saved_job(user_id: str, job_id: Any) -> bool:
+    """Atomic ``$pull`` delete of ONE saved job — True when removed."""
+    database = _require_database()
+    target = str(job_id or "").strip()
+    if not target:
+        return False
+    result = await database.master_vault.update_one(
+        {"user_id": user_id},
+        {"$pull": {"savedJobs": {"id": target}}},
+    )
+    return bool(getattr(result, "modified_count", 0))
+
+
+def save_job_item(
+    existing: Any,
+    *,
+    title: Any,
+    company: Any = "",
+    location: Any = "",
+    url: Any = "",
+    source: Any = "",
+    salary: Any = "",
+    text: Any = "",
+    limit: Any = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Save-or-bump ONE Sandhaan job in the savedJobs bucket.
+
+    Deterministic JD ``text`` composition happens in the ROUTE (the same
+    title / company · location · salary / description recipe as the legacy
+    save-jd endpoint) — this helper only dedupes + persists. Dedupe key: the
+    apply URL when present, else the normalized JD text (bump-to-top keeps the
+    stable id). The per-user ``limit`` cap is enforced CLEANLY — a full bucket
+    raises HTTP 409 (never a silent FIFO eviction). Returns ``(items, job)``
+    with the job at the FRONT of the bucket.
+    """
+    cap = _storage_cap(limit)
+    items = [dict(item) for item in (existing or []) if isinstance(item, dict)]
+    cleaned_text = _clean_text(text, JD_TEXT_MAX_LEN)
+    url_key = _normalize_jd_text(url)
+    text_key = _normalize_jd_text(cleaned_text)
+
+    def _match(item: Dict[str, Any]) -> bool:
+        if url_key and _normalize_jd_text(item.get("url")) == url_key:
+            return True
+        return bool(text_key) and _normalize_jd_text(item.get("text")) == text_key
+
+    now = _artifact_timestamp()
+    for index, item in enumerate(items):
+        if _match(item):
+            items.pop(index)
+            bumped = {
+                "id": _clean_artifact_id(item.get("id")),
+                "title": _clean_text(title or item.get("title"), JD_TITLE_MAX_LEN),
+                "company": _clean_text(company or item.get("company"), JD_COMPANY_MAX_LEN),
+                "location": _clean_text(location or item.get("location"), JD_COMPANY_MAX_LEN),
+                "url": _clean_text(url or item.get("url"), 600),
+                "source": _clean_text(source or item.get("source"), 60),
+                "salary": _clean_text(salary or item.get("salary"), JOB_FIELD_MAX_LEN),
+                "text": cleaned_text or _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
+                "updatedAt": now,
+            }
+            return [bumped] + items[: cap - 1], bumped
+    if len(items) >= cap:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Vault Saved Jobs storage is full ({cap}/{cap}) — "
+                "clear the Saved Jobs storage or delete a saved job first."
+            ),
+        )
+    fresh = {
+        "id": str(uuid.uuid4()),
+        "title": _clean_text(title, JD_TITLE_MAX_LEN),
+        "company": _clean_text(company, JD_COMPANY_MAX_LEN),
+        "location": _clean_text(location, JD_COMPANY_MAX_LEN),
+        "url": _clean_text(url, 600),
+        "source": _clean_text(source, 60),
+        "salary": _clean_text(salary, JOB_FIELD_MAX_LEN),
+        "text": cleaned_text,
+        "updatedAt": now,
+    }
+    return [fresh] + items, fresh
+
+
+async def clear_storage_bucket(user_id: str, bucket_key: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Bulk-clear ONE artifact bucket — ``$set {bucket_key: []}`` ONLY.
+
+    The surgical update never touches the 7 User Info profile sections, the
+    stored ``maxStorageLimit`` or the other three buckets. Returns the full
+    post-clear bucket state (alias shape — API reads) for the response.
+    """
+    if bucket_key not in STORAGE_BUCKET_KEYS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown storage bucket '{bucket_key}' — "
+                f"expected one of {list(STORAGE_BUCKET_KEYS)}."
+            ),
+        )
+    database = _require_database()
+    await database.master_vault.update_one(
+        {"user_id": user_id},
+        {"$set": {bucket_key: []}},
+    )
+    doc = await fetch_vault_document(user_id)
+    limit = resolve_storage_limit(doc or {})
+    return sanitize_artifact_buckets(doc or {}, limit=limit)
 
 
 def _require_database():

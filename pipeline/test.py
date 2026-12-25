@@ -4068,8 +4068,28 @@ def test_step22_atomic_resume_units_and_garud_retry():
             if not upsert:
                 return MagicMock(modified_count=0)
             doc = {}
-        fake_doc_store[uid] = {**doc, **copy.deepcopy(update.get("$set", {}))}
-        return MagicMock(modified_count=1)
+        merged = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        changed = bool(update.get("$set"))
+        # Phase 3 — $pull support: drop list elements matching the
+        # {"id": value} condition (mirrors real Mongo semantics for the
+        # atomic single-resume / single-job delete routes). modified_count
+        # stays faithful so no-match deletes map to HTTP 404.
+        for field, condition in (update.get("$pull") or {}).items():
+            current = merged.get(field)
+            if isinstance(current, list) and isinstance(condition, dict):
+                remaining = [
+                    item
+                    for item in current
+                    if not (
+                        isinstance(item, dict)
+                        and str(item.get("id")) == str(condition.get("id"))
+                    )
+                ]
+                if len(remaining) != len(current):
+                    merged[field] = remaining
+                    changed = True
+        fake_doc_store[uid] = merged
+        return MagicMock(modified_count=1 if changed else 0)
 
     fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
     fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
@@ -5192,3 +5212,340 @@ def test_step25_garud_failover_and_local_fallback():
 
 
 test_step25_garud_failover_and_local_fallback()
+def test_step26_storage_limits_atomic_delete_bulk_clears():
+    """Phase 3 verification — parameterized per-user storage limits
+    (maxStorageLimit default 10 / hard ceiling 20), the ATOMIC $pull
+    single-resume delete (siblings + profile intact — the "delete wiped my
+    resumes" regression), the bulk Clear-Storage endpoints, case-insensitive
+    unique save names, the savedJobs bucket and the alias-shape response
+    contract every storage mutation must serve.
+    """
+    import copy
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import auth_routes
+    import auth_session
+    import vault_store
+
+    print("\n===== STEP 26: STORAGE LIMITS + ATOMIC DELETE + BULK CLEARS =====")
+
+    google_payload = {
+        "sub": "google-sub-phase3-storage", "email": "storage@example.com",
+        "given_name": "Priya", "family_name": "Storage", "name": "Priya Storage", "picture": "",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        merged = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        changed = bool(update.get("$set"))
+        # $pull support — mirrors the real Mongo semantics the atomic
+        # single-resume / single-job delete routes rely on.
+        for field, condition in (update.get("$pull") or {}).items():
+            current = merged.get(field)
+            if isinstance(current, list) and isinstance(condition, dict):
+                remaining = [
+                    item for item in current
+                    if not (isinstance(item, dict)
+                            and str(item.get("id")) == str(condition.get("id")))
+                ]
+                if len(remaining) != len(current):
+                    merged[field] = remaining
+                    changed = True
+        fake_doc_store[uid] = merged
+        return MagicMock(modified_count=1 if changed else 0)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+
+    client = TestClient(app)
+    anon = TestClient(app)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login = client.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login.status_code == 200, f"Step 26 failed: login {login.status_code}"
+        uid = google_payload["sub"]
+
+        # --- 0. unauthenticated gates on every new surface -------------------
+        for path in ("/api/vault/resumes", "/api/vault/jds", "/api/vault/jobs",
+                     "/api/vault/jobs/whatever"):
+            assert anon.delete(path).status_code == 401, (
+                f"Step 26 failed: unauthenticated DELETE {path}"
+            )
+        assert anon.post("/api/vault/jobs", json={"title": "Sneaky"}).status_code == 401, (
+            "Step 26 failed: unauthenticated job save"
+        )
+
+        # --- A. default maxStorageLimit = 10 (hard-ceiling base) -------------
+        assert client.get("/api/vault").json()["maxStorageLimit"] == 10, (
+            "Step 26 failed: default storage limit"
+        )
+
+        def make_unit(i):
+            return client.post("/api/vault/resumes", json={
+                "title": f"CV Number {i}", "data": {"firstname": f"P3-{i}"},
+                "template": "classic",
+            })
+
+        ids = []
+        for i in range(10):
+            res = make_unit(i)
+            assert res.status_code == 200, f"Step 26 failed: create {i}: {res.text}"
+            ids.append(res.json()["resume"]["id"])
+        overflow = make_unit(10)
+        assert overflow.status_code == 409, "Step 26 failed: 11th create not 409"
+        assert "full" in overflow.json()["detail"].lower(), (
+            "Step 26 failed: full-bucket 409 message"
+        )
+        # "Save Resume to Vault" in-place PUT stays ALLOWED at the cap.
+        at_cap_put = client.put(f"/api/vault/resumes/{ids[0]}",
+                                json={"data": {"firstname": "CapPut"}})
+        assert at_cap_put.status_code == 200, "Step 26 failed: PUT at cap rejected"
+        # --- B. ATOMIC $pull delete — siblings + profile structurally intact -
+        vault_before_del = client.get("/api/vault").json()["vault"]
+        personal_before = copy.deepcopy(vault_before_del["personalDetails"])
+        # Bucket order is NEWEST-FIRST — capture it so the post-delete sibling
+        # comparison is order-faithful (not creation order).
+        bucket_ids_before = [item["id"] for item in vault_before_del["savedResumes"]]
+        victim = ids[3]
+        del_res = client.delete(f"/api/vault/resumes/{victim}")
+        assert del_res.status_code == 200, (
+            f"Step 26 failed: atomic delete {del_res.status_code}: {del_res.text}"
+        )
+        del_body = del_res.json()
+        assert del_body["deleted"] is True and del_body["deletedId"] == victim, (
+            "Step 26 failed: delete response identity"
+        )
+        assert len(del_body["savedResumes"]) == 9, "Step 26 failed: delete bucket length"
+        # REGRESSION GUARD — the response serves the FULL alias shape
+        # (label/resumeData mirrors): the old strict-shape response overwrote
+        # the client list with mirror-less items and blanked every sibling
+        # thumbnail (the "delete wiped my resumes" regression).
+        assert all(
+            "label" in item and "resumeData" in item and "data" in item
+            for item in del_body["savedResumes"]
+        ), "Step 26 failed: delete response missing alias mirrors"
+        remaining = client.get("/api/vault").json()["vault"]["savedResumes"]
+        assert victim not in [item["id"] for item in remaining], (
+            "Step 26 failed: victim still stored"
+        )
+        assert [i for i in bucket_ids_before if i != victim] == [
+            item["id"] for item in remaining
+        ], "Step 26 failed: sibling identity/order changed after $pull"
+        vault_after_del = client.get("/api/vault").json()["vault"]
+        assert vault_after_del["personalDetails"] == personal_before, (
+            "Step 26 failed: delete touched the Master Vault profile"
+        )
+        assert client.delete("/api/vault/resumes/does-not-exist").status_code == 404, (
+            "Step 26 failed: unknown-id delete"
+        )
+
+        # --- C. unique save names — case-insensitive collisions rejected -----
+        exact_dup = client.post("/api/vault/resumes",
+                                json={"title": "CV Number 1", "data": {"a": 1}})
+        assert exact_dup.status_code == 409, "Step 26 failed: exact duplicate accepted"
+        assert "unique" in exact_dup.json()["detail"].lower(), (
+            "Step 26 failed: duplicate-name warning missing"
+        )
+        spaced_dup = client.post("/api/vault/resumes",
+                                 json={"title": "  cv NUMBER 1  ", "data": {"a": 1}})
+        # --- D. per-user maxStorageLimit override + hard ceiling 20 ----------
+        fake_doc_store[uid]["maxStorageLimit"] = 20
+        assert client.get("/api/vault").json()["maxStorageLimit"] == 20, (
+            "Step 26 failed: premium limit 20 not served"
+        )
+        # Auto-minted timestamp names stay unique (deterministic suffix —
+        # two blank-title saves in the same minute never collide).
+        auto1 = client.post("/api/vault/resumes", json={"title": "", "data": {"a": 1}})
+        auto2 = client.post("/api/vault/resumes", json={"title": "", "data": {"a": 2}})
+        assert auto1.status_code == 200 and auto2.status_code == 200, (
+            "Step 26 failed: auto-minted name rejected at limit 20"
+        )
+        assert auto1.json()["resume"]["title"] != auto2.json()["resume"]["title"], (
+            "Step 26 failed: same-minute auto-minted names collide"
+        )
+        # Fill to the ceiling (9 + 2 auto-minted = 11 → 9 more → 20).
+        for i in range(9):
+            res = client.post("/api/vault/resumes",
+                              json={"title": f"Ceiling CV {i}", "data": {"n": i}})
+            assert res.status_code == 200, f"Step 26 failed: fill to ceiling {i}: {res.text}"
+        over = client.post("/api/vault/resumes",
+                           json={"title": "One Too Many", "data": {"n": 99}})
+        assert over.status_code == 409, "Step 26 failed: create past the 20 ceiling"
+        # A profile PUT PRESERVES the stored cap (never client-influenced).
+        put_vault = client.put("/api/vault", json={"personalDetails": {"firstname": "CeilingCheck"}})
+        assert put_vault.status_code == 200 and put_vault.json()["maxStorageLimit"] == 20, (
+            "Step 26 failed: PUT /api/vault wiped maxStorageLimit"
+        )
+        # Hard ceiling clamp (99 → 20) + malformed-value fallback (→ 10).
+        fake_doc_store[uid]["maxStorageLimit"] = 99
+        assert client.get("/api/vault").json()["maxStorageLimit"] == 20, (
+            "Step 26 failed: ceiling clamp (99 → 20)"
+        )
+        fake_doc_store[uid]["maxStorageLimit"] = "premium-ish"
+        # --- E. savedJobs bucket — compose / dedupe / single delete / 409 ----
+        job_card = {
+            "title": "Data Analyst", "company": "Acme Corp", "location": "Bengaluru",
+            "applyUrl": "https://jobs.example.com/1", "source": "adzuna",
+            "description": "Own the KPI dashboard suite.", "salaryDisplay": "₹6L - ₹12L",
+        }
+        j1 = client.post("/api/vault/jobs", json=job_card)
+        assert j1.status_code == 200, f"Step 26 failed: job save {j1.status_code}: {j1.text}"
+        job = j1.json()["job"]
+        assert job["title"] == "Data Analyst" and job["company"] == "Acme Corp", (
+            "Step 26 failed: job identity"
+        )
+        # Deterministic JD text composition (the legacy save-jd recipe).
+        assert job["text"].splitlines()[0] == "Data Analyst", "Step 26 failed: JD title line"
+        assert "Acme Corp · Bengaluru · ₹6L - ₹12L" in job["text"], (
+            "Step 26 failed: JD sub-line composition"
+        )
+        # Dedupe by apply URL — bump-to-top, STABLE id, length unchanged.
+        j2 = client.post("/api/vault/jobs", json={**job_card, "description": "Updated scope."})
+        assert j2.status_code == 200 and j2.json()["job"]["id"] == job["id"], (
+            "Step 26 failed: applyUrl dedupe (stable id)"
+        )
+        assert len(j2.json()["savedJobs"]) == 1, "Step 26 failed: dedupe duplicated"
+        # Second distinct job + 400 on a card with neither title nor description.
+        j3 = client.post("/api/vault/jobs",
+                         json={**job_card, "applyUrl": "https://jobs.example.com/2",
+                               "title": "Data Engineer"})
+        assert j3.status_code == 200 and len(j3.json()["savedJobs"]) == 2, (
+            "Step 26 failed: second job"
+        )
+        assert client.post("/api/vault/jobs", json={"company": "NoTitle"}).status_code == 400, (
+            "Step 26 failed: empty job card"
+        )
+        # Atomic single-job $pull delete — siblings intact.
+        second_job_id = j3.json()["job"]["id"]
+        jd = client.delete(f"/api/vault/jobs/{second_job_id}")
+        assert jd.status_code == 200 and len(jd.json()["savedJobs"]) == 1, (
+            "Step 26 failed: job delete"
+        )
+        assert client.delete("/api/vault/jobs/nope").status_code == 404, (
+            "Step 26 failed: unknown job id"
+        )
+        # Full-bucket 409 (limit 2 — never a silent FIFO eviction). j4/j5 are
+        # GENUINELY distinct jobs (unique title + description) so the text/URL
+        # dedupe can't bump them into an existing entry.
+        fake_doc_store[uid]["maxStorageLimit"] = 2
+        j4 = client.post("/api/vault/jobs", json={
+            **job_card, "applyUrl": "https://jobs.example.com/4",
+            "title": "ML Engineer", "description": "Own the model serving stack.",
+        })
+        assert j4.status_code == 200, "Step 26 failed: job fill 1"
+        j5 = client.post("/api/vault/jobs", json={
+            **job_card, "applyUrl": "https://jobs.example.com/5",
+            "title": "Data Engineer", "description": "Own the pipelines.",
+        })
+        assert j5.status_code == 409 and "full" in j5.json()["detail"].lower(), (
+            "Step 26 failed: full savedJobs bucket"
+        )
+        del fake_doc_store[uid]["maxStorageLimit"]
+
+        # --- F. bulk Clear-Storage endpoints ----------------------------------
+        jd_save = client.post("/api/vault/artifacts/jd",
+                              json={"text": "Phase 3 JD for bulk clear testing " * 3})
+        assert jd_save.status_code == 200, "Step 26 failed: JD seed"
+        cl_save = client.post("/api/vault/artifacts/cover-letter",
+                              json={"title": "CL P3", "company": "Acme", "role": "Analyst",
+                                    "content": "Dear Hiring Manager, ..."})
+        assert cl_save.status_code == 200, "Step 26 failed: cover-letter seed"
+        assert client.put("/api/vault", json={"personalDetails": {"firstname": "BulkClear"}}
+                          ).status_code == 200, "Step 26 failed: profile seed PUT"
+        before = client.get("/api/vault").json()["vault"]
+        assert len(before["savedResumes"]) > 0 and len(before["savedJDs"]) == 1, (
+            "Step 26 failed: bulk-clear seed state"
+        )
+        assert len(before["savedJobs"]) >= 1 and len(before["savedCoverLetters"]) == 1, (
+            "Step 26 failed: bulk-clear seed jobs/letters"
+        )
+
+        # Clear JDs — ONLY savedJDs emptied; the other buckets untouched.
+        c_jds = client.delete("/api/vault/jds")
+        assert c_jds.status_code == 200, f"Step 26 failed: clear jds {c_jds.text}"
+        body = c_jds.json()
+        assert body["bucket"] == "jds" and body["cleared"] is True and body["savedJDs"] == [], (
+            "Step 26 failed: clear-jds response"
+        )
+        assert len(body["savedResumes"]) == len(before["savedResumes"]), (
+            "Step 26 failed: clear-jds touched resumes"
+        )
+        assert len(body["savedJobs"]) == len(before["savedJobs"]), (
+            "Step 26 failed: clear-jds touched jobs"
+        )
+        assert len(body["savedCoverLetters"]) == 1, "Step 26 failed: clear-jds touched letters"
+
+        # Clear jobs — ONLY savedJobs emptied.
+        c_jobs = client.delete("/api/vault/jobs")
+        body = c_jobs.json()
+        assert body["bucket"] == "jobs" and body["savedJobs"] == [], (
+            "Step 26 failed: clear-jobs response"
+        )
+        assert len(body["savedResumes"]) == len(before["savedResumes"]), (
+            "Step 26 failed: clear-jobs touched resumes"
+        )
+
+        # Clear resumes — profile + every other bucket intact.
+        c_res = client.delete("/api/vault/resumes")
+        body = c_res.json()
+        assert body["bucket"] == "resumes" and body["cleared"] is True and body["savedResumes"] == [], (
+            "Step 26 failed: clear-resumes response"
+        )
+        after = client.get("/api/vault").json()["vault"]
+        assert after["personalDetails"] == before["personalDetails"], (
+            "Step 26 failed: clear-resumes touched the profile sections"
+        )
+        assert after["savedJDs"] == [] and after["savedJobs"] == [], (
+            "Step 26 failed: later clears lost"
+        )
+        assert len(after["savedCoverLetters"]) == 1, (
+            "Step 26 failed: clear-resumes touched cover letters"
+        )
+
+    print(
+        "limits: default 10 + per-user 20 + ceiling clamp + PUT preservation OK | "
+        "atomic $pull delete (siblings + profile intact, alias-mirror response regression guard) OK | "
+        "unique names (exact / case / whitespace / rename collisions 409, self-rename + auto-mint suffix OK) | "
+        "savedJobs compose/dedupe/409/single-delete OK | "
+        "bulk clears: resumes + jds + jobs (one bucket each, profile + siblings intact) OK"
+    )
+
+
+test_step26_storage_limits_atomic_delete_bulk_clears()

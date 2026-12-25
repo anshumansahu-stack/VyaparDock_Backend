@@ -70,11 +70,24 @@ class AuthSessionResponse(BaseModel):
 
 
 class VaultResponse(BaseModel):
-    """``{ vault, completion }`` (+ band) returned by ``GET/PUT /api/vault``."""
+    """``{ vault, completion }`` (+ band + maxStorageLimit) from ``GET/PUT /api/vault``.
+
+    Phase 3 — ``maxStorageLimit`` is the user's PER-BUCKET artifact slot cap
+    (savedResumes / savedJDs / savedCoverLetters / savedJobs): default 10,
+    scalable up to the hard system ceiling ``MAX_VAULT_STORAGE`` (20) for
+    future premium tiers. The frontend renders the storage capacity bars
+    ("4 / 10 slots used (40% Full)") and pre-checks "New Save in Vault"
+    against it.
+    """
 
     vault: Dict[str, Any]
     completion: int = Field(..., ge=0, le=100)
     band: str
+    maxStorageLimit: int = Field(
+        default=10,
+        ge=1,
+        description="Per-user artifact slot cap (default 10, hard ceiling 20).",
+    )
 
 
 class MessageResponse(BaseModel):
@@ -469,6 +482,78 @@ class SavedCoverLetterItem(BaseModel):
     role: str = Field(default="", description="Target role.")
     content: str = Field(default="", description="The full cover letter text.")
     updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/update.")
+
+
+class SavedJobItem(BaseModel):
+    """One stored Sandhaan job listing (savedJobs bucket — Phase 3).
+
+    Saved by Sandhaan's one-click "save job" (POST /api/vault/jobs); the
+    deterministic JD ``text`` (title / company · location · salary /
+    description) powers the Karman / QuickCraft handoffs from the Saved
+    Jobs tab. Deduped by apply URL when present, else by the normalized
+    JD text (bump-to-top, stable id); the bucket honours the per-user
+    ``maxStorageLimit`` (409 when full — never a silent FIFO eviction).
+    """
+
+    id: str = Field(..., description="Stable job artifact UUID.")
+    title: str = Field(default="", description="Job role title.")
+    company: str = Field(default="", description="Hiring company.")
+    location: str = Field(default="", description="Job location.")
+    url: str = Field(default="", description="External apply link ('' when the provider exposes none).")
+    source: str = Field(default="", description="Provider ('adzuna' | 'seeded_fallback').")
+    salary: str = Field(default="", description="Display salary band (e.g. '₹6L - ₹12L').")
+    text: str = Field(default="", description="Deterministically composed JD text (handoffs).")
+    updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/bump.")
+
+
+class SaveJobRequest(BaseModel):
+    """Body of ``POST /api/vault/jobs`` — save ONE Sandhaan job card.
+
+    Accepts the SandhaanJobCard field names directly (title / company /
+    location / applyUrl / source / description / salaryDisplay); the JD
+    text is composed deterministically server-side (never invented).
+    400 when the card carries neither a title nor a description.
+    """
+
+    title: str = Field(default="", description="Job role title.")
+    company: str = Field(default="", description="Hiring company.")
+    location: str = Field(default="", description="Job location.")
+    applyUrl: str = Field(default="", description="External application link.")
+    source: str = Field(default="", description="Provider tag ('adzuna' | 'seeded_fallback').")
+    description: str = Field(default="", description="Job description / summary.")
+    salaryDisplay: str = Field(default="", description="Display salary band.")
+
+
+class SaveJobResponse(BaseModel):
+    """``{ job, savedJobs }`` — the saved unit + the updated bucket."""
+
+    job: SavedJobItem = Field(..., description="The saved/deduped job unit.")
+    savedJobs: List[SavedJobItem] = Field(default_factory=list)
+
+
+class DeleteJobUnitResponse(BaseModel):
+    """``DELETE /api/vault/jobs/{jobId}`` result — ONLY that job is removed."""
+
+    deletedId: str = Field(default="", description="The removed job id.")
+    deleted: bool = Field(default=False, description="True — a 404 fires when nothing matched.")
+    savedJobs: List[SavedJobItem] = Field(default_factory=list)
+
+
+class ClearStorageResponse(BaseModel):
+    """Bulk-clear result — ``DELETE /api/vault/{resumes|jds|jobs}`` (Phase 3).
+
+    ``bucket`` echoes the cleared surface ('resumes' | 'jds' | 'jobs'); the
+    response serves ALL FOUR bucket lists (post-clear state, full legacy
+    alias mirrors for savedResumes) so the frontend syncs every tab in one
+    shot. Profile sections and the other buckets are NEVER touched.
+    """
+
+    bucket: str = Field(..., description="Cleared bucket slug: 'resumes' | 'jds' | 'jobs'.")
+    cleared: bool = Field(default=True, description="True — the bucket is empty after the call.")
+    savedJDs: List[SavedJDItem] = Field(default_factory=list)
+    savedResumes: List[SavedResumeItem] = Field(default_factory=list)
+    savedCoverLetters: List[SavedCoverLetterItem] = Field(default_factory=list)
+    savedJobs: List[SavedJobItem] = Field(default_factory=list)
 
 
 class SaveJDRequest(BaseModel):

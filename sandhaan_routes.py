@@ -49,7 +49,7 @@ from sandhaan_schemas import (
     SkillLibraryResponse,
 )
 from vault_store import (
-    read_artifact_buckets,
+    read_storage,
     upsert_saved_jd,
     write_artifact_buckets,
 )
@@ -168,7 +168,10 @@ async def save_sandhaan_jd(
     sub_line = " · ".join(part for part in (company, location, salary) if part)
     text = "\n".join(part for part in (title, sub_line, description) if part)
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
-    buckets["savedJDs"] = upsert_saved_jd(buckets["savedJDs"], text, title, company)
-    updated = await write_artifact_buckets(user_id, buckets)
+    # Phase 3 — the per-user maxStorageLimit drives the savedJDs FIFO cap.
+    buckets, storage_limit = await read_storage(user_id)
+    buckets["savedJDs"] = upsert_saved_jd(
+        buckets["savedJDs"], text, title, company, limit=storage_limit
+    )
+    updated = await write_artifact_buckets(user_id, buckets, limit=storage_limit)
     return SaveSandhaanJDResponse(savedJDs=updated["savedJDs"])

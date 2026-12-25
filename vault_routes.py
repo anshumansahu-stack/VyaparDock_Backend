@@ -23,8 +23,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from auth_session import get_current_user, read_session_token
 from auth_vault_schemas import (
+    ClearStorageResponse,
     CreateResumeUnitRequest,
     DeleteArtifactResponse,
+    DeleteJobUnitResponse,
     DeleteResumeUnitResponse,
     ProjectIngestRequest,
     ProjectIngestResponse,
@@ -36,6 +38,8 @@ from auth_vault_schemas import (
     SaveCoverLetterResponse,
     SaveJDRequest,
     SaveJDResponse,
+    SaveJobRequest,
+    SaveJobResponse,
     SaveResumeRequest,
     SaveResumeResponse,
     UpdateResumeUnitRequest,
@@ -55,16 +59,22 @@ from pipeline.step8_quickcraftAutoSelect import (
     generate_quickcraft_auto_select,
 )
 from vault_store import (
+    alias_resume_items,
+    clear_storage_bucket,
     compute_completion,
     completion_band,
     create_resume_unit,
     delete_artifact_item,
     derive_jd_title_company,
     fetch_vault_document,
-    read_artifact_buckets,
+    pull_resume_unit,
+    pull_saved_job,
+    read_storage,
     rename_resume_unit,
+    resolve_storage_limit,
     sanitize_artifact_buckets,
     sanitize_vault_payload,
+    save_job_item,
     save_vault_document,
     update_resume_unit,
     validate_responsibility_dates,
@@ -79,7 +89,7 @@ router = APIRouter(tags=["Vault"])
 
 @router.get("/api/vault", response_model=VaultResponse)
 async def get_vault(user: Dict[str, Any] = Depends(get_current_user)) -> VaultResponse:
-    """Fetch the authenticated user's master_vault + completion."""
+    """Fetch the authenticated user's master_vault + completion + storage cap."""
     vault = await fetch_vault_document(str(user["google_sub"]))
     if vault is None:
         # Uninitialized vault (e.g. a user from before the vault feature):
@@ -87,16 +97,24 @@ async def get_vault(user: Dict[str, Any] = Depends(get_current_user)) -> VaultRe
         # a complete document to work with.
         vault = sanitize_vault_payload({})
     completion = compute_completion(vault)
-    # FINAL v2 — the response vault ALSO carries the three 10-slot artifact
-    # buckets alongside the 7 core profile sections (additive; completion is
+    # Phase 3 — the PER-USER artifact storage cap (maxStorageLimit; default
+    # 10, hard ceiling 20) drives every bucket truncation AND is served to
+    # the frontend for the capacity bars ("4 / 10 slots used (40% Full)")
+    # + the "New Save in Vault" pre-check.
+    storage_limit = resolve_storage_limit(vault)
+    # FINAL v2 — the response vault ALSO carries the artifact buckets
+    # alongside the 7 core profile sections (additive; completion is
     # computed on the profile sections only).
-    response_vault = {**vault, **sanitize_artifact_buckets(vault)}
+    response_vault = {**vault, **sanitize_artifact_buckets(vault, limit=storage_limit)}
     # Phase 3A — clean READ-ONLY aggregated skill list for the /vault UI
     # (technicalSkills + every skillBags value); the raw skillBags map rides
     # along in the stored document but the form never reads it.
     response_vault["profileSkills"] = aggregate_profile_skills(vault)
     return VaultResponse(
-        vault=response_vault, completion=completion, band=completion_band(completion)
+        vault=response_vault,
+        completion=completion,
+        band=completion_band(completion),
+        maxStorageLimit=storage_limit,
     )
 
 
@@ -122,9 +140,14 @@ async def put_vault(
         )
     # FINAL v2 — the PUT carries ONLY the 7 User Info sections; PRESERVE the
     # stored artifact buckets (read-modify-write) so a profile save never
-    # wipes JD / resume / cover-letter storage.
+    # wipes JD / resume / cover-letter / jobs storage.
     stored_doc = await fetch_vault_document(str(user["google_sub"]))
-    cleaned.update(sanitize_artifact_buckets(stored_doc or {}))
+    # Phase 3 — PRESERVE the per-user storage cap: the strict VaultPayload
+    # never accepts maxStorageLimit from the client (premium tiers set it
+    # out-of-band), so a profile save must not wipe the stored value.
+    storage_limit = resolve_storage_limit(stored_doc or {})
+    cleaned.update(sanitize_artifact_buckets(stored_doc or {}, limit=storage_limit))
+    cleaned["maxStorageLimit"] = storage_limit
     # Phase 3A — automatic hidden per-entry skillBags extraction across the
     # four narrative sections (experiences / projects / responsibilities /
     # achievements). Added AFTER sanitize_vault_payload so its strict 7-key
@@ -134,7 +157,12 @@ async def put_vault(
     cleaned["skillBags"] = compute_skill_bags(cleaned)
     stored = await save_vault_document(str(user["google_sub"]), cleaned)
     completion = compute_completion(stored)
-    return VaultResponse(vault=stored, completion=completion, band=completion_band(completion))
+    return VaultResponse(
+        vault=stored,
+        completion=completion,
+        band=completion_band(completion),
+        maxStorageLimit=storage_limit,
+    )
 
 
 @router.post("/api/vault/projects/ingest", response_model=ProjectIngestResponse)
@@ -270,9 +298,11 @@ async def save_artifact_jd(
         title = title or derived_title
         company = company or derived_company
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
-    buckets["savedJDs"] = upsert_saved_jd(buckets["savedJDs"], text, title, company)
-    updated = await write_artifact_buckets(user_id, buckets)
+    # Phase 3 — read through read_storage so the per-user maxStorageLimit
+    # drives BOTH the dedupe/bump FIFO cap and the write truncation.
+    buckets, storage_limit = await read_storage(user_id)
+    buckets["savedJDs"] = upsert_saved_jd(buckets["savedJDs"], text, title, company, limit=storage_limit)
+    updated = await write_artifact_buckets(user_id, buckets, limit=storage_limit)
     return SaveJDResponse(savedJDs=updated["savedJDs"])
 
 
@@ -293,12 +323,15 @@ async def save_artifact_resume(
             detail="resumeData is required — send the tailored create_resume JSON snapshot.",
         )
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
+    buckets, storage_limit = await read_storage(user_id)
     buckets["savedResumes"] = upsert_saved_resume(
-        buckets["savedResumes"], body.label, body.template, body.resumeData, body.id
+        buckets["savedResumes"], body.label, body.template, body.resumeData, body.id,
+        limit=storage_limit,
     )
-    updated = await write_artifact_buckets(user_id, buckets)
-    return SaveResumeResponse(savedResumes=updated["savedResumes"])
+    updated = await write_artifact_buckets(user_id, buckets, limit=storage_limit)
+    # Phase 3 — serve the FULL alias shape (label/resumeData mirrors) so the
+    # response never blanks the storage cards' previews.
+    return SaveResumeResponse(savedResumes=alias_resume_items(updated["savedResumes"]))
 
 
 @router.post("/api/vault/artifacts/cover-letter", response_model=SaveCoverLetterResponse)
@@ -317,7 +350,7 @@ async def save_artifact_cover_letter(
             status_code=400, detail="Cover letter content is required — nothing to save."
         )
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
+    buckets, storage_limit = await read_storage(user_id)
     buckets["savedCoverLetters"] = upsert_saved_cover_letter(
         buckets["savedCoverLetters"],
         body.title,
@@ -325,8 +358,9 @@ async def save_artifact_cover_letter(
         body.role,
         body.content,
         body.id,
+        limit=storage_limit,
     )
-    updated = await write_artifact_buckets(user_id, buckets)
+    updated = await write_artifact_buckets(user_id, buckets, limit=storage_limit)
     return SaveCoverLetterResponse(savedCoverLetters=updated["savedCoverLetters"])
 
 
@@ -351,19 +385,23 @@ async def delete_artifact(
             ),
         )
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
+    buckets, storage_limit = await read_storage(user_id)
     items, deleted = delete_artifact_item(buckets[bucket_key], item_id)
     if not deleted:
         raise HTTPException(
             status_code=404, detail=f"No {bucket} artifact with id '{item_id}'."
         )
     buckets[bucket_key] = items
-    updated = await write_artifact_buckets(user_id, buckets)
+    updated = await write_artifact_buckets(user_id, buckets, limit=storage_limit)
+    served = updated[bucket_key]
+    # Phase 3 — the resume bucket is served with its full alias shape.
+    if bucket_key == "savedResumes":
+        served = alias_resume_items(served)
     return DeleteArtifactResponse(
         bucket=bucket.strip().lower(),
         deletedId=item_id,
         deleted=True,
-        **{bucket_key: updated[bucket_key]},
+        **{bucket_key: served},
     )
 
 
@@ -393,10 +431,12 @@ async def create_resume_unit_route(
     body: CreateResumeUnitRequest,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> ResumeUnitResponse:
-    """Create ONE new atomic saved resume unit (fresh resumeId, 10-slot cap).
+    """Create ONE new atomic saved resume unit (fresh resumeId, per-user cap).
 
     400 on an empty ``data`` payload; 409 when the bucket is already full
-    (clean rejection — never a silent FIFO eviction of an existing file).
+    (clean rejection — never a silent FIFO eviction of an existing file) or
+    when the save name COLLIDES with an existing unit (Phase 3 — names are
+    case-insensitively unique: ``title.trim().toLowerCase()``).
     """
     if not body.data:
         raise HTTPException(
@@ -404,7 +444,7 @@ async def create_resume_unit_route(
             detail="data is required — send the canonical create_resume JSON payload.",
         )
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
+    buckets, storage_limit = await read_storage(user_id)
     items = create_resume_unit(
         buckets["savedResumes"],
         title=body.title,
@@ -412,9 +452,14 @@ async def create_resume_unit_route(
         template=body.template,
         profileImage=body.profileImage,
         sectionOrder=body.sectionOrder,
+        limit=storage_limit,
     )
-    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
-    saved = updated["savedResumes"]
+    updated = await write_artifact_buckets(
+        user_id, {**buckets, "savedResumes": items}, limit=storage_limit
+    )
+    # Phase 3 — serve the FULL alias shape (label/resumeData mirrors), exactly
+    # like GET /api/vault, so optimistic client updates never blank previews.
+    saved = alias_resume_items(updated["savedResumes"])
     return ResumeUnitResponse(
         resume=saved[0] if saved else {"id": "", "data": body.data},
         savedResumes=saved,
@@ -439,7 +484,7 @@ async def update_resume_unit_route(
             detail="data is required — send the canonical create_resume JSON payload.",
         )
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
+    buckets, storage_limit = await read_storage(user_id)
     items, found = update_resume_unit(
         buckets["savedResumes"],
         resume_id,
@@ -452,10 +497,13 @@ async def update_resume_unit_route(
         raise HTTPException(
             status_code=404, detail=f"No saved resume with id '{resume_id}'."
         )
-    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    updated = await write_artifact_buckets(
+        user_id, {**buckets, "savedResumes": items}, limit=storage_limit
+    )
+    served = alias_resume_items(updated["savedResumes"])
     return ResumeUnitResponse(
-        resume=_find_resume_unit(updated, resume_id),
-        savedResumes=updated["savedResumes"],
+        resume=_find_resume_unit({"savedResumes": served}, resume_id),
+        savedResumes=served,
     )
 
 
@@ -468,19 +516,23 @@ async def rename_resume_unit_route(
     """Rename ONE saved resume unit (title/filename) IN PLACE.
 
     ``updatedAt`` stays untouched (a rename is not a content change).
-    400 on a blank title; 404 on unknown resumeId.
+    400 on a blank title; 404 on unknown resumeId; 409 when the new name
+    COLLIDES with another unit (Phase 3 — case-insensitively unique names).
     """
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
+    buckets, storage_limit = await read_storage(user_id)
     items, found = rename_resume_unit(buckets["savedResumes"], resume_id, body.title)
     if not found:
         raise HTTPException(
             status_code=404, detail=f"No saved resume with id '{resume_id}'."
         )
-    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    updated = await write_artifact_buckets(
+        user_id, {**buckets, "savedResumes": items}, limit=storage_limit
+    )
+    served = alias_resume_items(updated["savedResumes"])
     return ResumeUnitResponse(
-        resume=_find_resume_unit(updated, resume_id),
-        savedResumes=updated["savedResumes"],
+        resume=_find_resume_unit({"savedResumes": served}, resume_id),
+        savedResumes=served,
     )
 
 
@@ -490,17 +542,130 @@ async def delete_resume_unit_route(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> DeleteResumeUnitResponse:
     """Delete ONLY the resumeId unit — profile sections and every other saved
-    resume are untouched. 404 when nothing matched."""
+    resume are untouched. 404 when nothing matched.
+
+    Phase 3 (atomic-delete fix) — the removal is a SURGICAL MongoDB
+    ``$pull: {"savedResumes": {"id": resumeId}}`` (ONE update statement, no
+    read-modify-write round trip): sibling resumes are structurally untouched
+    and the response serves the FULL alias shape (the old strict-shape
+    response overwrote the client list with mirror-less items, blanking every
+    sibling thumbnail — the "delete wiped my resumes" regression).
+    """
     user_id = str(user["google_sub"])
-    buckets = await read_artifact_buckets(user_id)
-    items, deleted = delete_artifact_item(buckets["savedResumes"], resume_id)
+    deleted = await pull_resume_unit(user_id, resume_id)
     if not deleted:
         raise HTTPException(
             status_code=404, detail=f"No saved resume with id '{resume_id}'."
         )
-    updated = await write_artifact_buckets(user_id, {**buckets, "savedResumes": items})
+    doc = await fetch_vault_document(user_id)
+    storage_limit = resolve_storage_limit(doc or {})
+    buckets = sanitize_artifact_buckets(doc or {}, limit=storage_limit)
     return DeleteResumeUnitResponse(
         deletedId=str(resume_id).strip(),
         deleted=True,
-        savedResumes=updated["savedResumes"],
+        savedResumes=buckets["savedResumes"],
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — Saved Jobs bucket + bulk "Clear Storage" endpoints
+# ---------------------------------------------------------------------------
+# savedJobs: Sandhaan's one-click job saves (the JD text is composed
+# deterministically from the card — the same recipe as the legacy save-jd
+# endpoint). The three bulk clears $set EXACTLY ONE bucket to [] (profile
+# sections + the other buckets are never touched) and serve the full
+# post-clear state for a one-shot frontend sync.
+
+
+@router.post("/api/vault/jobs", response_model=SaveJobResponse)
+async def save_vault_job(
+    body: SaveJobRequest, user: Dict[str, Any] = Depends(get_current_user)
+) -> SaveJobResponse:
+    """Save ONE Sandhaan job card into the savedJobs bucket (per-user cap).
+
+    The JD ``text`` is composed deterministically (title / company · location
+    · salary / description — the legacy save-jd recipe); dedupe keys on the
+    apply URL when present, else the normalized text (bump-to-top, stable id).
+    400 when the card carries neither title nor description; 409 when the
+    bucket is full (clean rejection — never a silent FIFO eviction).
+    """
+    title = (body.title or "").strip()
+    description = (body.description or "").strip()
+    if not title and not description:
+        raise HTTPException(
+            status_code=400, detail="Job card has no title or description — nothing to save."
+        )
+    company = (body.company or "").strip()
+    location = (body.location or "").strip()
+    salary = (body.salaryDisplay or "").strip()
+    sub_line = " · ".join(part for part in (company, location, salary) if part)
+    text = "\n".join(part for part in (title, sub_line, description) if part)
+    user_id = str(user["google_sub"])
+    buckets, storage_limit = await read_storage(user_id)
+    items, job = save_job_item(
+        buckets["savedJobs"],
+        title=title,
+        company=company,
+        location=location,
+        url=(body.applyUrl or "").strip(),
+        source=(body.source or "").strip(),
+        salary=salary,
+        text=text,
+        limit=storage_limit,
+    )
+    updated = await write_artifact_buckets(
+        user_id, {**buckets, "savedJobs": items}, limit=storage_limit
+    )
+    return SaveJobResponse(job=job, savedJobs=updated["savedJobs"])
+
+
+@router.delete("/api/vault/jobs", response_model=ClearStorageResponse)
+async def clear_saved_jobs(user: Dict[str, Any] = Depends(get_current_user)) -> ClearStorageResponse:
+    """Bulk-clear the ENTIRE savedJobs bucket — one surgical ``$set``."""
+    buckets = await clear_storage_bucket(str(user["google_sub"]), "savedJobs")
+    return ClearStorageResponse(bucket="jobs", cleared=True, **buckets)
+
+
+@router.delete("/api/vault/jobs/{job_id}", response_model=DeleteJobUnitResponse)
+async def delete_saved_job(
+    job_id: str, user: Dict[str, Any] = Depends(get_current_user)
+) -> DeleteJobUnitResponse:
+    """Delete ONLY the jobId unit (atomic ``$pull``) — siblings untouched.
+
+    404 when nothing matched.
+    """
+    user_id = str(user["google_sub"])
+    deleted = await pull_saved_job(user_id, job_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404, detail=f"No saved job with id '{job_id}'."
+        )
+    doc = await fetch_vault_document(user_id)
+    storage_limit = resolve_storage_limit(doc or {})
+    buckets = sanitize_artifact_buckets(doc or {}, limit=storage_limit)
+    return DeleteJobUnitResponse(
+        deletedId=str(job_id).strip(),
+        deleted=True,
+        savedJobs=buckets["savedJobs"],
+    )
+
+
+@router.delete("/api/vault/resumes", response_model=ClearStorageResponse)
+async def clear_saved_resumes(
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> ClearStorageResponse:
+    """Bulk-clear the ENTIRE savedResumes bucket — one surgical ``$set``.
+
+    The 7 profile sections, the stored ``maxStorageLimit`` and the other
+    buckets are NEVER touched; the full post-clear state is served for a
+    one-shot frontend sync.
+    """
+    buckets = await clear_storage_bucket(str(user["google_sub"]), "savedResumes")
+    return ClearStorageResponse(bucket="resumes", cleared=True, **buckets)
+
+
+@router.delete("/api/vault/jds", response_model=ClearStorageResponse)
+async def clear_saved_jds(user: Dict[str, Any] = Depends(get_current_user)) -> ClearStorageResponse:
+    """Bulk-clear the ENTIRE savedJDs bucket — one surgical ``$set``."""
+    buckets = await clear_storage_bucket(str(user["google_sub"]), "savedJDs")
+    return ClearStorageResponse(bucket="jds", cleared=True, **buckets)
