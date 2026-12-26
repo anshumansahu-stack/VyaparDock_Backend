@@ -520,6 +520,22 @@ class SavedJobItem(BaseModel):
         default="",
         description="ISO-8601 UTC timestamp set when the job is first marked 'Applied' ('' otherwise).",
     )
+    appliedResumeId: str = Field(
+        default="",
+        description=(
+            "Phase 5 final polish — the Vault resumeId of the resume version "
+            "submitted with this application ('' when unknown). Attached via "
+            "PATCH /api/vault/jobs/{jobId}/status; never cleared by later stages."
+        ),
+    )
+    appliedResumeTitle: str = Field(
+        default="",
+        description=(
+            "Phase 5 final polish — filename of the resume version submitted "
+            "with this application ('' when unknown); the Saved Jobs tab "
+            "renders it as the 'Applied with' provenance badge."
+        ),
+    )
     text: str = Field(default="", description="Deterministically composed JD text (Karman/QuickCraft handoffs).")
 
 
@@ -561,9 +577,24 @@ class UpdateJobStatusRequest(BaseModel):
     (400 on anything else). Marking "Applied" stamps ``appliedAt`` when it
     is still empty (the first Applied marking is the historical record —
     later stages never clear it).
+
+    Phase 5 final polish — the OPTIONAL ``appliedResumeId`` +
+    ``appliedResumeTitle`` attach the Vault resume version the user
+    submitted (the /view_resume and /karman_o_meter "Apply to Saved Job"
+    flows pass the active resume's identity so the Saved Jobs tab can
+    track exactly which file was sent). Non-blank values win; omitted
+    values keep the stored record.
     """
 
     status: str = Field(default="", description="The new application stage (required, validated).")
+    appliedResumeId: str = Field(
+        default="",
+        description="Optional Vault resumeId of the submitted resume version (recorded, never invented).",
+    )
+    appliedResumeTitle: str = Field(
+        default="",
+        description="Optional filename of the submitted resume version (recorded, never invented).",
+    )
 
 
 class SaveJobResponse(BaseModel):

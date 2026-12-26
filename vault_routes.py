@@ -673,10 +673,23 @@ async def update_saved_job_status(
     ``appliedAt`` when still empty — the first Applied marking is the
     historical record and later stages never clear it. The job's position,
     jobId and savedAt are preserved; 404 on an unknown jobId.
+
+    Phase 5 final polish — the OPTIONAL ``appliedResumeId`` +
+    ``appliedResumeTitle`` attach the Vault resume version the user
+    submitted (the /view_resume and /karman_o_meter "Apply to Saved Job"
+    flows pass the active resume's identity). Non-blank values win;
+    omitted values keep the stored record and later stages never erase
+    the provenance.
     """
     user_id = str(user["google_sub"])
     buckets, storage_limit = await read_storage(user_id)
-    items, found, job = set_job_status(buckets["savedJobs"], job_id, body.status)
+    items, found, job = set_job_status(
+        buckets["savedJobs"],
+        job_id,
+        body.status,
+        applied_resume_id=body.appliedResumeId,
+        applied_resume_title=body.appliedResumeTitle,
+    )
     if not found:
         raise HTTPException(
             status_code=404, detail=f"No saved job with id '{job_id}'."

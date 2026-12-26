@@ -5914,3 +5914,270 @@ def test_step27_saved_jobs_phase5():
 
 
 test_step27_saved_jobs_phase5()
+
+
+def test_step28_saved_job_resume_provenance():
+    """Phase 5 FINAL POLISH verification — resume-version provenance +
+    the complete Phase 5 Saved Jobs surface sweep: POST /api/vault/jobs,
+    the atomic POST /api/sandhaan/save-both, PATCH /api/vault/jobs/{jobId}/
+    status attaching appliedResumeId + appliedResumeTitle (provenance
+    survives later stages AND dedupe re-saves; omitted values never erase
+    the stored record), the atomic single-job $pull delete, the bulk
+    DELETE /api/vault/jobs clear and the maxStorageLimit enforcement
+    (10 default / 20 hard ceiling). Fully offline (fake motor DB +
+    mocked Google seam — the Step 27 harness pattern)."""
+    import copy
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import auth_routes
+    import auth_session
+    import vault_store
+
+    print("\n===== STEP 28: SAVED JOB RESUME PROVENANCE (PHASE 5 POLISH) =====")
+
+    google_payload = {
+        "sub": "google-sub-phase5-provenance", "email": "prov@example.com",
+        "given_name": "Prov", "family_name": "Enance", "name": "Prov Enance", "picture": "",
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == google_payload["sub"]:
+            return copy.deepcopy({
+                "google_sub": google_payload["sub"], "email": google_payload["email"],
+                "name": google_payload["name"], "avatar_url": "",
+                "created_at": None, "last_login_at": None,
+            })
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        merged = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        changed = bool(update.get("$set"))
+
+        def _pull_matches(item, condition):
+            if not isinstance(item, dict) or not isinstance(condition, dict):
+                return False
+            if "$or" in condition:
+                return any(_pull_matches(item, sub) for sub in condition["$or"])
+            return all(
+                str(item.get(key)) == str(value)
+                for key, value in condition.items()
+                if not key.startswith("$")
+            )
+
+        for field, condition in (update.get("$pull") or {}).items():
+            current = merged.get(field)
+            if isinstance(current, list) and isinstance(condition, dict):
+                remaining = [item for item in current if not _pull_matches(item, condition)]
+                if len(remaining) != len(current):
+                    merged[field] = remaining
+                    changed = True
+        fake_doc_store[uid] = merged
+        return MagicMock(modified_count=1 if changed else 0)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+    client = TestClient(app)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login = client.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login.status_code == 200, f"Step 28 failed: login {login.status_code}"
+        uid = google_payload["sub"]
+
+        # --- A. POST /api/vault/jobs — the base listing -----------------------
+        card = {
+            "jobId": "adzuna-prov-1", "title": "Product Analyst", "company": "Proven",
+            "location": "Gurugram", "applyUrl": "https://jobs.example.com/prov1",
+            "source": "adzuna", "salary": "₹8L - ₹14L",
+            "description": "Own the product metrics stack.", "matchScore": 88,
+            "matchedSkills": ["SQL", "Python"], "missingSkills": ["Tableau"],
+        }
+        r1 = client.post("/api/vault/jobs", json=card)
+        assert r1.status_code == 200, f"Step 28 failed: job save {r1.status_code}: {r1.text}"
+        job = r1.json()["job"]
+        assert job["jobId"] == "adzuna-prov-1" and job["status"] == "Saved", (
+            "Step 28 failed: base save contract"
+        )
+        # Provenance fields ship with the canonical contract — blank until
+        # an explicit PATCH attaches them (never invented).
+        assert job["appliedResumeId"] == "" and job["appliedResumeTitle"] == "", (
+            "Step 28 failed: provenance should default to blank"
+        )
+        # --- B. POST /api/sandhaan/save-both — atomic job + JD write -----------
+        both_card = {
+            "jobId": "adzuna-prov-2", "title": "Growth Analyst", "company": "Atomic",
+            "location": "Remote", "applyUrl": "https://jobs.example.com/prov2",
+            "source": "adzuna", "description": "Own the growth loop.", "matchScore": 74,
+        }
+        b1 = client.post("/api/sandhaan/save-both", json=both_card)
+        assert b1.status_code == 200, f"Step 28 failed: save-both {b1.status_code}: {b1.text}"
+        assert len(b1.json()["savedJobs"]) == 2 and len(b1.json()["savedJDs"]) == 1, (
+            "Step 28 failed: save-both dual write"
+        )
+
+        # --- C. PATCH status — appliedResumeId / appliedResumeTitle provenance -
+        patch_url = "/api/vault/jobs/adzuna-prov-1/status"
+        p1 = client.patch(patch_url, json={
+            "status": "Applied",
+            "appliedResumeId": "resume-unit-abc123",
+            "appliedResumeTitle": "Final CV v2.pdf",
+        })
+        assert p1.status_code == 200, f"Step 28 failed: provenance PATCH {p1.text}"
+        p_job = p1.json()["job"]
+        assert p_job["status"] == "Applied" and p_job["appliedAt"], (
+            "Step 28 failed: Applied stamp"
+        )
+        assert p_job["appliedResumeId"] == "resume-unit-abc123", (
+            "Step 28 failed: appliedResumeId not recorded"
+        )
+        assert p_job["appliedResumeTitle"] == "Final CV v2.pdf", (
+            "Step 28 failed: appliedResumeTitle not recorded"
+        )
+        # The provenance + first-Applied stamp SURVIVE a later stage.
+        p2 = client.patch(patch_url, json={"status": "Interviewing"})
+        assert p2.status_code == 200 and p2.json()["job"]["appliedResumeTitle"] == "Final CV v2.pdf", (
+            "Step 28 failed: later stage erased the provenance"
+        )
+        assert p2.json()["job"]["appliedAt"] == p_job["appliedAt"], (
+            "Step 28 failed: later stage cleared appliedAt"
+        )
+        # A DEDUPE RE-SAVE (no provenance in the body) keeps BOTH the tracked
+        # status and the stored provenance record intact.
+        r2 = client.post("/api/vault/jobs", json=card)
+        assert r2.status_code == 200 and r2.json()["job"]["status"] == "Interviewing", (
+            "Step 28 failed: re-save downgraded the tracked status"
+        )
+        assert r2.json()["job"]["appliedResumeId"] == "resume-unit-abc123", (
+            "Step 28 failed: re-save erased the provenance"
+        )
+        # An explicit non-blank value OVERWRITES; a blank/omitted one never does.
+        p3 = client.patch(patch_url, json={
+            "status": "Applied",
+            "appliedResumeId": "",
+            "appliedResumeTitle": "Latest CV v3.pdf",
+        })
+        assert p3.status_code == 200 and (
+            p3.json()["job"]["appliedResumeTitle"] == "Latest CV v3.pdf"
+        ), "Step 28 failed: explicit provenance override"
+        assert p3.json()["job"]["appliedResumeId"] == "resume-unit-abc123", (
+            "Step 28 failed: blank appliedResumeId erased the stored record"
+        )
+        # The provenance round-trips through GET /api/vault (the SavedJobItem
+        # response contract the /vault Saved Jobs tab reads).
+        served = client.get("/api/vault").json()["vault"]["savedJobs"]
+        assert any(
+            item["jobId"] == "adzuna-prov-1"
+            and item["appliedResumeTitle"] == "Latest CV v3.pdf"
+            for item in served
+        ), "Step 28 failed: GET /api/vault did not serve the provenance"
+        # --- D. atomic single-job $pull delete — siblings intact ---------------
+        personal_before = copy.deepcopy(
+            client.get("/api/vault").json()["vault"]["personalDetails"]
+        )
+        d1 = client.delete("/api/vault/jobs/adzuna-prov-2")
+        assert d1.status_code == 200 and len(d1.json()["savedJobs"]) == 1, (
+            "Step 28 failed: atomic single-job delete"
+        )
+        after_vault = client.get("/api/vault").json()["vault"]
+        assert after_vault["personalDetails"] == personal_before, (
+            "Step 28 failed: delete touched the profile"
+        )
+        assert len(after_vault["savedJDs"]) == 1, "Step 28 failed: delete touched savedJDs"
+
+        # --- E. maxStorageLimit — 10 default fill → 409, then the 20 ceiling --
+        # Bucket holds adzuna-prov-1; fill to the DEFAULT cap of 10.
+        for i in range(9):
+            res = client.post("/api/vault/jobs", json={
+                "jobId": f"adzuna-fill-{i}", "title": f"Filler {i}", "company": "FillCo",
+                "location": "Delhi", "applyUrl": f"https://jobs.example.com/fill{i}",
+                "description": f"Filler job {i}.",
+            })
+            assert res.status_code == 200, f"Step 28 failed: fill to default cap {i}: {res.text}"
+        over10 = client.post("/api/vault/jobs", json={
+            "jobId": "adzuna-over-10", "title": "One Too Many", "company": "FillCo",
+            "location": "Delhi", "applyUrl": "https://jobs.example.com/over10",
+            "description": "Eleventh filler.",
+        })
+        assert over10.status_code == 409 and "full" in over10.json()["detail"].lower(), (
+            "Step 28 failed: 11th job past the default cap 10"
+        )
+        # Hard ceiling 20 — premium override fills to 20, the 21st is refused.
+        fake_doc_store[uid]["maxStorageLimit"] = 20
+        for i in range(10):
+            res = client.post("/api/vault/jobs", json={
+                "jobId": f"adzuna-ceil-{i}", "title": f"Ceiling {i}", "company": "CeilCo",
+                "location": "Mumbai", "applyUrl": f"https://jobs.example.com/ceil{i}",
+                "description": f"Ceiling filler {i}.",
+            })
+            assert res.status_code == 200, f"Step 28 failed: fill to ceiling {i}: {res.text}"
+        over20 = client.post("/api/vault/jobs", json={
+            "jobId": "adzuna-over-20", "title": "Way Too Many", "company": "CeilCo",
+            "location": "Mumbai", "applyUrl": "https://jobs.example.com/over20",
+            "description": "Twenty-first filler.",
+        })
+        assert over20.status_code == 409, "Step 28 failed: 21st job past the 20 ceiling"
+        assert client.get("/api/vault").json()["maxStorageLimit"] == 20, (
+            "Step 28 failed: ceiling limit not served"
+        )
+        # An out-of-range value clamps DOWN to the hard system ceiling.
+        fake_doc_store[uid]["maxStorageLimit"] = 99
+        assert client.get("/api/vault").json()["maxStorageLimit"] == 20, (
+            "Step 28 failed: ceiling clamp (99 → 20)"
+        )
+        del fake_doc_store[uid]["maxStorageLimit"]
+        # --- F. bulk DELETE /api/vault/jobs — ONLY savedJobs emptied -----------
+        c1 = client.delete("/api/vault/jobs")
+        assert c1.status_code == 200, f"Step 28 failed: bulk clear {c1.text}"
+        c_body = c1.json()
+        assert c_body["bucket"] == "jobs" and c_body["savedJobs"] == [], (
+            "Step 28 failed: bulk clear bucket"
+        )
+        assert len(c_body["savedJDs"]) == 1 and c_body["savedResumes"] == [], (
+            "Step 28 failed: bulk clear touched other buckets"
+        )
+        final_vault = client.get("/api/vault").json()["vault"]
+        assert final_vault["savedJobs"] == [], "Step 28 failed: clear not persisted"
+        assert final_vault["personalDetails"] == personal_before, (
+            "Step 28 failed: bulk clear touched the profile"
+        )
+
+    print(
+        "POST /api/vault/jobs (provenance defaults blank) OK | "
+        "POST /api/sandhaan/save-both (atomic dual write) OK | "
+        "PATCH status appliedResumeId/appliedResumeTitle provenance (recorded on Applied; "
+        "survives later stages + dedupe re-saves; blank never erases; explicit wins; "
+        "served by GET /api/vault) OK | "
+        "atomic $pull delete (profile + savedJDs intact) OK | "
+        "maxStorageLimit (default 10 fill → 409; ceiling 20 fill → 21st 409; 99 → 20 clamp) OK | "
+        "bulk DELETE /api/vault/jobs (one bucket only) OK"
+    )
+
+
+test_step28_saved_job_resume_provenance()

@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-12-26
+
+### Added — Phase 5 (Final Polish): Saved Job Resume Provenance (appliedResumeId / appliedResumeTitle)
+
+- `auth_vault_schemas.py`: **`SavedJobItem` grew the resume-version provenance pair** — `appliedResumeId` + `appliedResumeTitle` (the Vault resume file the user submitted with the application; blank until an explicit PATCH records it — never invented). `UpdateJobStatusRequest` (the `PATCH /api/vault/jobs/{jobId}/status` body) grew the same two OPTIONAL fields.
+- `vault_store.py`: `normalize_saved_job_item` migrates/blank-defaults the provenance pair on every sanitize pass (pre-polish items simply read `""`); **`set_job_status` accepts `applied_resume_id` / `applied_resume_title`** — non-blank values WIN, blank/omitted values keep the stored record (a later stage — Interviewing / Rejected / Closed / Saved — never erases which resume version was submitted, mirroring the first-Applied `appliedAt` stamp rule).
+- `vault_routes.py`: the PATCH status route threads `body.appliedResumeId` / `body.appliedResumeTitle` into `set_job_status` — the /view_resume + /karman_o_meter "Apply to Saved Job ▾" flows pass the active resume's identity so the /vault Saved Jobs tab can track exactly which file was sent.
+- `pipeline/test.py`: **NEW Step 28** (`test_step28_saved_job_resume_provenance`): POST /api/vault/jobs (provenance defaults blank) · POST /api/sandhaan/save-both (atomic dual write) · the FULL PATCH provenance contract (recorded on Applied; survives later stages AND dedupe re-saves; blank never erases; explicit non-blank overrides; round-trips through GET /api/vault) · atomic single-job `$pull` delete (profile + savedJDs intact) · maxStorageLimit enforcement (default 10 fill → clean 409; per-user 20 ceiling fill → 21st 409; 99 → 20 clamp) · bulk DELETE /api/vault/jobs (one bucket only). Fully offline (fake motor DB + mocked Google seam — the Step 27 harness pattern).
+
+### Verification
+
+- `pipeline/test.py` Steps 1–28 → **exit 0** in `vyapardock_env`.
+- Frontend counterpart: `npm run build` exit 0 · `npx eslint` on all 6 modified/created files exit 0 (see the VyaparDock CHANGELOG).
+
 ## 2026-12-25
 
 ### Added — Phase 5: Saved Jobs Application Tracking (Phase 5 contract · save-both · status pipeline)

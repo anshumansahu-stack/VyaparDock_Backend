@@ -627,6 +627,11 @@ def normalize_saved_job_item(item: Any) -> Dict[str, Any]:
         "status": status,
         "savedAt": saved_at,
         "appliedAt": _clean_text(item.get("appliedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
+        # Phase 5 final polish — the resume-version provenance record
+        # (appliedResumeId / appliedResumeTitle): stored as-is when present,
+        # blank-migrated to "" for items saved before the provenance contract.
+        "appliedResumeId": _clean_text(item.get("appliedResumeId"), RESUME_LABEL_MAX_LEN),
+        "appliedResumeTitle": _clean_text(item.get("appliedResumeTitle"), RESUME_LABEL_MAX_LEN),
         "text": _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
     }
 
@@ -1341,7 +1346,11 @@ def save_job_item(
 
 
 def set_job_status(
-    existing: Any, job_id: Any, status: Any
+    existing: Any,
+    job_id: Any,
+    status: Any,
+    applied_resume_id: Any = None,
+    applied_resume_title: Any = None,
 ) -> Tuple[List[Dict[str, Any]], bool, Dict[str, Any]]:
     """Phase 5 — PATCH the application stage of ONE saved job.
 
@@ -1351,6 +1360,14 @@ def set_job_status(
     historical record and later stages (Interviewing / Rejected / Closed /
     Saved) never clear it. Legacy Phase 3 items (stored under ``id``) are
     matched through the normalize migration.
+
+    Phase 5 final polish — the OPTIONAL ``applied_resume_id`` +
+    ``applied_resume_title`` attach the resume-version provenance (the
+    /view_resume and /karman_o_meter "Apply to Saved Job" flows pass the
+    active resume's identity). NON-BLANK values win; omitted/blank values
+    keep the stored record — a later stage never erases which resume file
+    was submitted. Nothing is ever invented (zero-hallucination: the
+    provenance is always client-supplied or previously stored).
     """
     clean_status = _clean_text(status, 40)
     if clean_status not in JOB_STATUSES:
@@ -1358,6 +1375,8 @@ def set_job_status(
             status_code=400,
             detail=f"status must be one of: {', '.join(JOB_STATUSES)}.",
         )
+    clean_resume_id = _clean_text(applied_resume_id, RESUME_LABEL_MAX_LEN)
+    clean_resume_title = _clean_text(applied_resume_title, RESUME_LABEL_MAX_LEN)
     items = [normalize_saved_job_item(item) for item in (existing or []) if isinstance(item, dict)]
     target = _clean_text(job_id, JOB_ID_MAX_LEN)
     now = _artifact_timestamp()
@@ -1366,6 +1385,10 @@ def set_job_status(
             item["status"] = clean_status
             if clean_status == "Applied" and not item.get("appliedAt"):
                 item["appliedAt"] = now
+            if clean_resume_id:
+                item["appliedResumeId"] = clean_resume_id
+            if clean_resume_title:
+                item["appliedResumeTitle"] = clean_resume_title
             items[index] = item
             return items, True, dict(item)
     return items, False, {}
