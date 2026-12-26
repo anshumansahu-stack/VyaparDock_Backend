@@ -42,6 +42,7 @@ from auth_vault_schemas import (
     SaveJobResponse,
     SaveResumeRequest,
     SaveResumeResponse,
+    UpdateJobStatusRequest,
     UpdateResumeUnitRequest,
     VaultPayload,
     VaultResponse,
@@ -76,6 +77,7 @@ from vault_store import (
     sanitize_vault_payload,
     save_job_item,
     save_vault_document,
+    set_job_status,
     update_resume_unit,
     validate_responsibility_dates,
     upsert_saved_cover_letter,
@@ -583,11 +585,14 @@ async def save_vault_job(
 ) -> SaveJobResponse:
     """Save ONE Sandhaan job card into the savedJobs bucket (per-user cap).
 
-    The JD ``text`` is composed deterministically (title / company · location
-    · salary / description — the legacy save-jd recipe); dedupe keys on the
-    apply URL when present, else the normalized text (bump-to-top, stable id).
-    400 when the card carries neither title nor description; 409 when the
-    bucket is full (clean rejection — never a silent FIFO eviction).
+    Phase 5 contract — the JD ``text`` is composed deterministically (title /
+    company · location · salary / description — the legacy save-jd recipe);
+    dedupe match order: explicit ``jobId`` → apply URL → normalized text
+    (bump-to-top, stable jobId). An explicit ``status`` ("Applied" — the
+    Apply Now tracking flow) stamps ``appliedAt``; an omitted status saves as
+    "Saved" and never downgrades a tracked status on re-save. 400 when the
+    card carries neither title nor description (or an unknown status); 409
+    when the bucket is full (clean rejection — never a silent FIFO eviction).
     """
     title = (body.title or "").strip()
     description = (body.description or "").strip()
@@ -597,19 +602,24 @@ async def save_vault_job(
         )
     company = (body.company or "").strip()
     location = (body.location or "").strip()
-    salary = (body.salaryDisplay or "").strip()
+    salary = (body.salary or "").strip()
     sub_line = " · ".join(part for part in (company, location, salary) if part)
     text = "\n".join(part for part in (title, sub_line, description) if part)
     user_id = str(user["google_sub"])
     buckets, storage_limit = await read_storage(user_id)
     items, job = save_job_item(
         buckets["savedJobs"],
+        jobId=(body.jobId or "").strip(),
         title=title,
         company=company,
         location=location,
-        url=(body.applyUrl or "").strip(),
+        applyUrl=(body.applyUrl or "").strip(),
         source=(body.source or "").strip(),
         salary=salary,
+        matchScore=body.matchScore,
+        matchedSkills=body.matchedSkills,
+        missingSkills=body.missingSkills,
+        status=(body.status or "").strip(),
         text=text,
         limit=storage_limit,
     )
@@ -648,6 +658,33 @@ async def delete_saved_job(
         deleted=True,
         savedJobs=buckets["savedJobs"],
     )
+
+
+@router.patch("/api/vault/jobs/{job_id}/status", response_model=SaveJobResponse)
+async def update_saved_job_status(
+    job_id: str,
+    body: UpdateJobStatusRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> SaveJobResponse:
+    """Phase 5 — update ONE saved job's application stage (in place).
+
+    ``status`` must be one of 'Saved' | 'Applied' | 'Interviewing' |
+    'Rejected / Closed' (400 on anything else). Marking "Applied" stamps
+    ``appliedAt`` when still empty — the first Applied marking is the
+    historical record and later stages never clear it. The job's position,
+    jobId and savedAt are preserved; 404 on an unknown jobId.
+    """
+    user_id = str(user["google_sub"])
+    buckets, storage_limit = await read_storage(user_id)
+    items, found, job = set_job_status(buckets["savedJobs"], job_id, body.status)
+    if not found:
+        raise HTTPException(
+            status_code=404, detail=f"No saved job with id '{job_id}'."
+        )
+    updated = await write_artifact_buckets(
+        user_id, {**buckets, "savedJobs": items}, limit=storage_limit
+    )
+    return SaveJobResponse(job=job, savedJobs=updated["savedJobs"])
 
 
 @router.delete("/api/vault/resumes", response_model=ClearStorageResponse)

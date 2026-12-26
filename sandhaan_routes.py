@@ -38,10 +38,12 @@ from pipeline.sandhaan_engine import (
     run_sandhaan_search,
     search_skill_library,
 )
+from auth_vault_schemas import SaveJobRequest
 from sandhaan_schemas import (
     NormalizeSkillsRequest,
     NormalizeSkillsResponse,
     ProfileSkillsResponse,
+    SaveBothResponse,
     SaveSandhaanJDRequest,
     SaveSandhaanJDResponse,
     SandhaanSearchRequest,
@@ -50,6 +52,7 @@ from sandhaan_schemas import (
 )
 from vault_store import (
     read_storage,
+    save_job_item,
     upsert_saved_jd,
     write_artifact_buckets,
 )
@@ -175,3 +178,63 @@ async def save_sandhaan_jd(
     )
     updated = await write_artifact_buckets(user_id, buckets, limit=storage_limit)
     return SaveSandhaanJDResponse(savedJDs=updated["savedJDs"])
+
+
+@router.post("/api/sandhaan/save-both", response_model=SaveBothResponse)
+async def save_sandhaan_both(
+    body: SaveJobRequest, user: Dict[str, Any] = Depends(get_current_user)
+) -> SaveBothResponse:
+    """Phase 5 — ATOMIC "Save Both": the job card into savedJobs AND the
+    composed JD text into savedJDs in ONE request.
+
+    Both buckets are written through a SINGLE surgical ``$set``
+    (write_artifact_buckets) — atomic per document, and both honour the
+    per-user ``maxStorageLimit`` (a full savedJobs bucket rejects the whole
+    save with 409 — never a silent FIFO eviction). The JD text uses the
+    established deterministic composition (title / company · location ·
+    salary / description — byte-identical to the legacy save-jd recipe and
+    the frontend's composeJdText). 400 when the card carries neither title
+    nor description.
+    """
+    title = (body.title or "").strip()
+    description = (body.description or "").strip()
+    if not title and not description:
+        raise HTTPException(
+            status_code=400, detail="Job card has no title or description — nothing to save."
+        )
+    company = (body.company or "").strip()
+    location = (body.location or "").strip()
+    salary = (body.salary or "").strip()
+    sub_line = " · ".join(part for part in (company, location, salary) if part)
+    text = "\n".join(part for part in (title, sub_line, description) if part)
+    user_id = str(user["google_sub"])
+    buckets, storage_limit = await read_storage(user_id)
+    job_items, job = save_job_item(
+        buckets["savedJobs"],
+        jobId=(body.jobId or "").strip(),
+        title=title,
+        company=company,
+        location=location,
+        applyUrl=(body.applyUrl or "").strip(),
+        source=(body.source or "").strip(),
+        salary=salary,
+        matchScore=body.matchScore,
+        matchedSkills=body.matchedSkills,
+        missingSkills=body.missingSkills,
+        status=(body.status or "").strip(),
+        text=text,
+        limit=storage_limit,
+    )
+    jd_items = upsert_saved_jd(
+        buckets["savedJDs"], text, title, company, limit=storage_limit
+    )
+    updated = await write_artifact_buckets(
+        user_id,
+        {**buckets, "savedJobs": job_items, "savedJDs": jd_items},
+        limit=storage_limit,
+    )
+    return SaveBothResponse(
+        job=job,
+        savedJobs=updated["savedJobs"],
+        savedJDs=updated["savedJDs"],
+    )

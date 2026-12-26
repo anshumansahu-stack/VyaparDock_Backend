@@ -485,43 +485,85 @@ class SavedCoverLetterItem(BaseModel):
 
 
 class SavedJobItem(BaseModel):
-    """One stored Sandhaan job listing (savedJobs bucket — Phase 3).
+    """One stored Sandhaan job listing (savedJobs bucket — Phase 5 contract).
 
-    Saved by Sandhaan's one-click "save job" (POST /api/vault/jobs); the
-    deterministic JD ``text`` (title / company · location · salary /
-    description) powers the Karman / QuickCraft handoffs from the Saved
-    Jobs tab. Deduped by apply URL when present, else by the normalized
-    JD text (bump-to-top, stable id); the bucket honours the per-user
+    Saved via POST /api/vault/jobs (Save Job / Save Both) or the Apply Now
+    tracking flow (``status: "Applied"`` auto-save); the deterministic JD
+    ``text`` (title / company · location · salary / description) powers the
+    Karman / QuickCraft handoffs from the Saved Jobs tab.
+
+    Identity + dedupe: ``jobId`` (the provider-native listing id when the
+    card carries one, else a minted UUID) — re-saving the same jobId /
+    applyUrl / JD text bumps the existing entry in place (stable jobId,
+    tracked status + appliedAt preserved). The bucket honours the per-user
     ``maxStorageLimit`` (409 when full — never a silent FIFO eviction).
+    Legacy Phase 3 items (``id`` / ``url`` / ``updatedAt``) are migrated to
+    this contract on every sanitize pass.
     """
 
-    id: str = Field(..., description="Stable job artifact UUID.")
+    jobId: str = Field(..., description="Stable job identity (provider-native id or minted UUID).")
     title: str = Field(default="", description="Job role title.")
     company: str = Field(default="", description="Hiring company.")
     location: str = Field(default="", description="Job location.")
-    url: str = Field(default="", description="External apply link ('' when the provider exposes none).")
-    source: str = Field(default="", description="Provider ('adzuna' | 'seeded_fallback').")
     salary: str = Field(default="", description="Display salary band (e.g. '₹6L - ₹12L').")
-    text: str = Field(default="", description="Deterministically composed JD text (handoffs).")
-    updatedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the last save/bump.")
+    source: str = Field(default="", description="Provider ('adzuna' | 'jooble' | 'seeded_fallback').")
+    applyUrl: str = Field(default="", description="External apply link ('' when the provider exposes none).")
+    matchScore: int = Field(default=0, ge=0, le=100, description="Karman skill-match coverage 0-100.")
+    matchedSkills: List[str] = Field(default_factory=list, description="Matched JD skills at save time.")
+    missingSkills: List[str] = Field(default_factory=list, description="Missing JD skills at save time.")
+    status: str = Field(
+        default="Saved",
+        description="Application stage: 'Saved' | 'Applied' | 'Interviewing' | 'Rejected / Closed'.",
+    )
+    savedAt: str = Field(default="", description="ISO-8601 UTC timestamp of the original save.")
+    appliedAt: str = Field(
+        default="",
+        description="ISO-8601 UTC timestamp set when the job is first marked 'Applied' ('' otherwise).",
+    )
+    text: str = Field(default="", description="Deterministically composed JD text (Karman/QuickCraft handoffs).")
 
 
 class SaveJobRequest(BaseModel):
     """Body of ``POST /api/vault/jobs`` — save ONE Sandhaan job card.
 
-    Accepts the SandhaanJobCard field names directly (title / company /
-    location / applyUrl / source / description / salaryDisplay); the JD
-    text is composed deterministically server-side (never invented).
-    400 when the card carries neither a title nor a description.
+    Accepts the SandhaanJobCard field names directly (jobId / title /
+    company / location / applyUrl / source / salary / description /
+    matchScore / matchedSkills / missingSkills); the JD text is composed
+    deterministically server-side (never invented).
+
+    ``status`` is optional: omitted → the saved entry is "Saved" (a re-save
+    of an existing jobId NEVER downgrades a tracked status); "Applied" (the
+    Apply Now tracking flow) stamps ``appliedAt``. 400 when the card carries
+    neither a title nor a description, or an unknown status.
     """
 
+    jobId: str = Field(default="", description="Provider-native listing id (minted UUID when omitted).")
     title: str = Field(default="", description="Job role title.")
     company: str = Field(default="", description="Hiring company.")
     location: str = Field(default="", description="Job location.")
     applyUrl: str = Field(default="", description="External application link.")
-    source: str = Field(default="", description="Provider tag ('adzuna' | 'seeded_fallback').")
-    description: str = Field(default="", description="Job description / summary.")
-    salaryDisplay: str = Field(default="", description="Display salary band.")
+    source: str = Field(default="", description="Provider tag ('adzuna' | 'jooble' | 'seeded_fallback').")
+    salary: str = Field(default="", description="Display salary band.")
+    description: str = Field(default="", description="Job description / summary (composes the JD text).")
+    matchScore: int = Field(default=0, description="Karman skill-match coverage 0-100 (clamped).")
+    matchedSkills: List[str] = Field(default_factory=list, description="Matched JD skills.")
+    missingSkills: List[str] = Field(default_factory=list, description="Missing JD skills.")
+    status: str = Field(
+        default="",
+        description="Optional explicit stage ('Saved' | 'Applied' | 'Interviewing' | 'Rejected / Closed').",
+    )
+
+
+class UpdateJobStatusRequest(BaseModel):
+    """Body of ``PATCH /api/vault/jobs/{jobId}/status`` — the application stage.
+
+    One of 'Saved' | 'Applied' | 'Interviewing' | 'Rejected / Closed'
+    (400 on anything else). Marking "Applied" stamps ``appliedAt`` when it
+    is still empty (the first Applied marking is the historical record —
+    later stages never clear it).
+    """
+
+    status: str = Field(default="", description="The new application stage (required, validated).")
 
 
 class SaveJobResponse(BaseModel):

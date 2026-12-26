@@ -450,6 +450,20 @@ COVER_LETTER_CONTENT_MAX_LEN = 20000
 JD_TITLE_MAX_LEN = 200
 JD_COMPANY_MAX_LEN = 120
 JOB_FIELD_MAX_LEN = 300
+# Phase 5 — savedJobs contract clamps: the provider-native jobId (adzuna /
+# jooble listing ids are NOT UUIDs — kept verbatim, clamped), the per-skill
+# text clamp and the matched/missing skill-list cap.
+JOB_ID_MAX_LEN = 80
+JOB_SKILL_MAX_LEN = 80
+JOB_SKILL_LIST_MAX = 50
+# The four application stages (PATCH /api/vault/jobs/{jobId}/status validates
+# against exactly this tuple; "Rejected / Closed" carries the spaced slash).
+JOB_STATUSES: Tuple[str, ...] = (
+    "Saved",
+    "Applied",
+    "Interviewing",
+    "Rejected / Closed",
+)
 RESUME_LABEL_MAX_LEN = 120
 ARTIFACT_TIMESTAMP_MAX_LEN = 40
 
@@ -557,6 +571,66 @@ def normalize_saved_resume_item(item: Any) -> Dict[str, Any]:
     }
 
 
+def _clean_job_skill_list(value: Any) -> List[str]:
+    """Phase 5 — clean a matched/missing skill list (clamped, deduped, capped)."""
+    if not isinstance(value, list):
+        return []
+    cleaned: List[str] = []
+    for entry in value:
+        text = _clean_text(entry, JOB_SKILL_MAX_LEN)
+        if text and text not in cleaned:
+            cleaned.append(text)
+        if len(cleaned) >= JOB_SKILL_LIST_MAX:
+            break
+    return cleaned
+
+
+def normalize_saved_job_item(item: Any) -> Dict[str, Any]:
+    """Canonical Phase 5 STORAGE shape for one savedJobs listing.
+
+    Accepts the Phase 5 contract AND the legacy Phase 3 shape (``id`` /
+    ``url`` / ``updatedAt``) and migrates it: ``jobId`` keeps a provider-native
+    listing id VERBATIM (adzuna/jooble ids are not UUIDs — clamped only),
+    minting a fresh UUID solely when the item carries no identity;
+    ``applyUrl`` ← ``url``; ``savedAt`` ← ``updatedAt``. ``status`` validates
+    against :data:`JOB_STATUSES` (unknown → "Saved"); ``matchScore`` clamps
+    into [0, 100]; ``appliedAt`` survives as the historical first-Applied
+    stamp ('' when never applied).
+    """
+    if not isinstance(item, dict):
+        item = {}
+    job_id = _clean_text(item.get("jobId") or item.get("id"), JOB_ID_MAX_LEN)
+    if not job_id:
+        job_id = str(uuid.uuid4())
+    status = _clean_text(item.get("status"), 40)
+    if status not in JOB_STATUSES:
+        status = "Saved"
+    try:
+        match_score = int(item.get("matchScore"))
+    except (TypeError, ValueError):
+        match_score = 0
+    match_score = max(0, min(100, match_score))
+    saved_at = _clean_text(item.get("savedAt") or item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN)
+    if not saved_at:
+        saved_at = _artifact_timestamp()
+    return {
+        "jobId": job_id,
+        "title": _clean_text(item.get("title"), JD_TITLE_MAX_LEN),
+        "company": _clean_text(item.get("company"), JD_COMPANY_MAX_LEN),
+        "location": _clean_text(item.get("location"), JD_COMPANY_MAX_LEN),
+        "salary": _clean_text(item.get("salary"), JOB_FIELD_MAX_LEN),
+        "source": _clean_text(item.get("source"), 60),
+        "applyUrl": _clean_text(item.get("applyUrl") or item.get("url"), 600),
+        "matchScore": match_score,
+        "matchedSkills": _clean_job_skill_list(item.get("matchedSkills")),
+        "missingSkills": _clean_job_skill_list(item.get("missingSkills")),
+        "status": status,
+        "savedAt": saved_at,
+        "appliedAt": _clean_text(item.get("appliedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
+        "text": _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
+    }
+
+
 def sanitize_artifact_buckets(
     raw: Any, *, aliases: bool = True, limit: Any = None
 ) -> Dict[str, List[Dict[str, Any]]]:
@@ -633,22 +707,11 @@ def sanitize_artifact_buckets(
             }
         )
 
-    # Phase 3 — the savedJobs bucket (Sandhaan one-click job saves).
-    savedJobs: List[Dict[str, Any]] = []
-    for item in bucket_items("savedJobs"):
-        savedJobs.append(
-            {
-                "id": _clean_artifact_id(item.get("id")),
-                "title": _clean_text(item.get("title"), JD_TITLE_MAX_LEN),
-                "company": _clean_text(item.get("company"), JD_COMPANY_MAX_LEN),
-                "location": _clean_text(item.get("location"), JD_COMPANY_MAX_LEN),
-                "url": _clean_text(item.get("url"), 600),
-                "source": _clean_text(item.get("source"), 60),
-                "salary": _clean_text(item.get("salary"), JOB_FIELD_MAX_LEN),
-                "text": _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
-                "updatedAt": _clean_text(item.get("updatedAt"), ARTIFACT_TIMESTAMP_MAX_LEN),
-            }
-        )
+    # Phase 3/5 — the savedJobs bucket (Sandhaan job saves); every item
+    # normalizes to the Phase 5 contract (legacy id/url/updatedAt migrated).
+    savedJobs: List[Dict[str, Any]] = [
+        normalize_saved_job_item(item) for item in bucket_items("savedJobs")
+    ]
 
     return {
         "savedJDs": savedJDs,
@@ -1147,14 +1210,19 @@ async def pull_resume_unit(user_id: str, resume_id: Any) -> bool:
 
 
 async def pull_saved_job(user_id: str, job_id: Any) -> bool:
-    """Atomic ``$pull`` delete of ONE saved job — True when removed."""
+    """Atomic ``$pull`` delete of ONE saved job — True when removed.
+
+    Phase 5 — the ``$pull`` condition matches the Phase 5 ``jobId`` AND the
+    legacy Phase 3 ``id`` field (``$pull`` supports per-element query
+    operators), so pre-Phase 5 documents remain deletable.
+    """
     database = _require_database()
     target = str(job_id or "").strip()
     if not target:
         return False
     result = await database.master_vault.update_one(
         {"user_id": user_id},
-        {"$pull": {"savedJobs": {"id": target}}},
+        {"$pull": {"savedJobs": {"$or": [{"jobId": target}, {"id": target}]}}},
     )
     return bool(getattr(result, "modified_count", 0))
 
@@ -1162,33 +1230,62 @@ async def pull_saved_job(user_id: str, job_id: Any) -> bool:
 def save_job_item(
     existing: Any,
     *,
+    jobId: Any = "",
     title: Any,
     company: Any = "",
     location: Any = "",
-    url: Any = "",
+    applyUrl: Any = "",
     source: Any = "",
     salary: Any = "",
+    matchScore: Any = 0,
+    matchedSkills: Any = None,
+    missingSkills: Any = None,
+    status: Any = "",
     text: Any = "",
     limit: Any = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Save-or-bump ONE Sandhaan job in the savedJobs bucket.
+    """Save-or-bump ONE Sandhaan job in the savedJobs bucket (Phase 5).
 
     Deterministic JD ``text`` composition happens in the ROUTE (the same
     title / company · location · salary / description recipe as the legacy
-    save-jd endpoint) — this helper only dedupes + persists. Dedupe key: the
-    apply URL when present, else the normalized JD text (bump-to-top keeps the
-    stable id). The per-user ``limit`` cap is enforced CLEANLY — a full bucket
-    raises HTTP 409 (never a silent FIFO eviction). Returns ``(items, job)``
-    with the job at the FRONT of the bucket.
+    save-jd endpoint) — this helper only dedupes + persists. Dedupe match
+    order: the explicit ``jobId`` (provider-native id or UUID), then the
+    apply URL, then the normalized JD text (bump-to-top keeps the stable
+    jobId). Content fields refresh from the request (omitted → the stored
+    value survives).
+
+    Status semantics: an explicit ``status`` (validated against
+    :data:`JOB_STATUSES` — 400 otherwise; the Apply Now tracking flow passes
+    "Applied") WINS and stamps ``appliedAt`` when still empty; an omitted
+    status means "Saved" for a fresh entry and PRESERVES the tracked status
+    on a bump (re-saving never downgrades an Applied job). ``savedAt`` keeps
+    the original save time. The per-user ``limit`` cap is enforced CLEANLY —
+    a full bucket raises HTTP 409 (never a silent FIFO eviction).
+    Returns ``(items, job)`` with the job at the FRONT of the bucket.
     """
     cap = _storage_cap(limit)
-    items = [dict(item) for item in (existing or []) if isinstance(item, dict)]
+    items = [normalize_saved_job_item(item) for item in (existing or []) if isinstance(item, dict)]
     cleaned_text = _clean_text(text, JD_TEXT_MAX_LEN)
-    url_key = _normalize_jd_text(url)
+    job_id_key = _clean_text(jobId, JOB_ID_MAX_LEN)
+    url_key = _normalize_jd_text(applyUrl)
     text_key = _normalize_jd_text(cleaned_text)
+    requested_status = _clean_text(status, 40)
+    if requested_status and requested_status not in JOB_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status must be one of: {', '.join(JOB_STATUSES)}.",
+        )
+    try:
+        clean_match_score = max(0, min(100, int(matchScore)))
+    except (TypeError, ValueError):
+        clean_match_score = 0
+    clean_matched = _clean_job_skill_list(matchedSkills)
+    clean_missing = _clean_job_skill_list(missingSkills)
 
     def _match(item: Dict[str, Any]) -> bool:
-        if url_key and _normalize_jd_text(item.get("url")) == url_key:
+        if job_id_key and item.get("jobId") == job_id_key:
+            return True
+        if url_key and _normalize_jd_text(item.get("applyUrl")) == url_key:
             return True
         return bool(text_key) and _normalize_jd_text(item.get("text")) == text_key
 
@@ -1196,17 +1293,24 @@ def save_job_item(
     for index, item in enumerate(items):
         if _match(item):
             items.pop(index)
-            bumped = {
-                "id": _clean_artifact_id(item.get("id")),
-                "title": _clean_text(title or item.get("title"), JD_TITLE_MAX_LEN),
-                "company": _clean_text(company or item.get("company"), JD_COMPANY_MAX_LEN),
-                "location": _clean_text(location or item.get("location"), JD_COMPANY_MAX_LEN),
-                "url": _clean_text(url or item.get("url"), 600),
-                "source": _clean_text(source or item.get("source"), 60),
-                "salary": _clean_text(salary or item.get("salary"), JOB_FIELD_MAX_LEN),
-                "text": cleaned_text or _clean_text(item.get("text"), JD_TEXT_MAX_LEN),
-                "updatedAt": now,
-            }
+            bumped = dict(item)
+            # Content refresh — request values win; omitted → keep stored.
+            bumped["title"] = _clean_text(title, JD_TITLE_MAX_LEN) or item["title"]
+            bumped["company"] = _clean_text(company, JD_COMPANY_MAX_LEN) or item["company"]
+            bumped["location"] = _clean_text(location, JD_COMPANY_MAX_LEN) or item["location"]
+            bumped["applyUrl"] = _clean_text(applyUrl, 600) or item["applyUrl"]
+            bumped["source"] = _clean_text(source, 60) or item["source"]
+            bumped["salary"] = _clean_text(salary, JOB_FIELD_MAX_LEN) or item["salary"]
+            bumped["matchScore"] = clean_match_score or item["matchScore"]
+            bumped["matchedSkills"] = clean_matched or item["matchedSkills"]
+            bumped["missingSkills"] = clean_missing or item["missingSkills"]
+            bumped["text"] = cleaned_text or item["text"]
+            # Status — the explicit request wins (stamping appliedAt when
+            # empty); otherwise the tracked status + appliedAt survive.
+            if requested_status:
+                bumped["status"] = requested_status
+                if requested_status == "Applied" and not bumped.get("appliedAt"):
+                    bumped["appliedAt"] = now
             return [bumped] + items[: cap - 1], bumped
     if len(items) >= cap:
         raise HTTPException(
@@ -1216,18 +1320,55 @@ def save_job_item(
                 "clear the Saved Jobs storage or delete a saved job first."
             ),
         )
+    fresh_status = requested_status or "Saved"
     fresh = {
-        "id": str(uuid.uuid4()),
+        "jobId": job_id_key or str(uuid.uuid4()),
         "title": _clean_text(title, JD_TITLE_MAX_LEN),
         "company": _clean_text(company, JD_COMPANY_MAX_LEN),
         "location": _clean_text(location, JD_COMPANY_MAX_LEN),
-        "url": _clean_text(url, 600),
-        "source": _clean_text(source, 60),
         "salary": _clean_text(salary, JOB_FIELD_MAX_LEN),
+        "source": _clean_text(source, 60),
+        "applyUrl": _clean_text(applyUrl, 600),
+        "matchScore": clean_match_score,
+        "matchedSkills": clean_matched,
+        "missingSkills": clean_missing,
+        "status": fresh_status,
+        "savedAt": now,
+        "appliedAt": now if fresh_status == "Applied" else "",
         "text": cleaned_text,
-        "updatedAt": now,
     }
     return [fresh] + items, fresh
+
+
+def set_job_status(
+    existing: Any, job_id: Any, status: Any
+) -> Tuple[List[Dict[str, Any]], bool, Dict[str, Any]]:
+    """Phase 5 — PATCH the application stage of ONE saved job.
+
+    Returns ``(items, found, job)``. ``status`` validates against
+    :data:`JOB_STATUSES` (400 on anything else). Marking "Applied" stamps
+    ``appliedAt`` when still empty — the first Applied marking is the
+    historical record and later stages (Interviewing / Rejected / Closed /
+    Saved) never clear it. Legacy Phase 3 items (stored under ``id``) are
+    matched through the normalize migration.
+    """
+    clean_status = _clean_text(status, 40)
+    if clean_status not in JOB_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status must be one of: {', '.join(JOB_STATUSES)}.",
+        )
+    items = [normalize_saved_job_item(item) for item in (existing or []) if isinstance(item, dict)]
+    target = _clean_text(job_id, JOB_ID_MAX_LEN)
+    now = _artifact_timestamp()
+    for index, item in enumerate(items):
+        if item["jobId"] == target:
+            item["status"] = clean_status
+            if clean_status == "Applied" and not item.get("appliedAt"):
+                item["appliedAt"] = now
+            items[index] = item
+            return items, True, dict(item)
+    return items, False, {}
 
 
 async def clear_storage_bucket(user_id: str, bucket_key: str) -> Dict[str, List[Dict[str, Any]]]:

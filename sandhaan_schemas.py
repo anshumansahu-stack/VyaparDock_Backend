@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from auth_vault_schemas import SavedJDItem
+from auth_vault_schemas import SavedJDItem, SavedJobItem
 
 
 class SandhaanSearchRequest(BaseModel):
@@ -153,4 +153,19 @@ class SaveSandhaanJDRequest(BaseModel):
 class SaveSandhaanJDResponse(BaseModel):
     """``{ savedJDs }`` — the updated bucket (newest first, max 10)."""
 
+    savedJDs: List[SavedJDItem] = Field(default_factory=list)
+
+
+class SaveBothResponse(BaseModel):
+    """``{ job, savedJobs, savedJDs }`` — Phase 5 "Save Both" result.
+
+    ``POST /api/sandhaan/save-both`` writes BOTH buckets in ONE surgical
+    ``$set`` (atomic per document): the job listing into savedJobs (Phase 5
+    contract — jobId/matchScore/matchedSkills/missingSkills/status/appliedAt)
+    and the deterministically composed JD text into savedJDs (the legacy
+    dedupe/bump rules). Both buckets honour the per-user ``maxStorageLimit``.
+    """
+
+    job: SavedJobItem = Field(..., description="The saved/deduped job unit.")
+    savedJobs: List[SavedJobItem] = Field(default_factory=list)
     savedJDs: List[SavedJDItem] = Field(default_factory=list)

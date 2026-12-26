@@ -5269,16 +5269,25 @@ def test_step26_storage_limits_atomic_delete_bulk_clears():
             doc = {}
         merged = {**doc, **copy.deepcopy(update.get("$set", {}))}
         changed = bool(update.get("$set"))
+
         # $pull support — mirrors the real Mongo semantics the atomic
-        # single-resume / single-job delete routes rely on.
+        # single-resume / single-job delete routes rely on, INCLUDING the
+        # Phase 5 $or condition ({"$or": [{"jobId": t}, {"id": t}]}).
+        def _pull_matches(item, condition):
+            if not isinstance(item, dict) or not isinstance(condition, dict):
+                return False
+            if "$or" in condition:
+                return any(_pull_matches(item, sub) for sub in condition["$or"])
+            return all(
+                str(item.get(key)) == str(value)
+                for key, value in condition.items()
+                if not key.startswith("$")
+            )
+
         for field, condition in (update.get("$pull") or {}).items():
             current = merged.get(field)
             if isinstance(current, list) and isinstance(condition, dict):
-                remaining = [
-                    item for item in current
-                    if not (isinstance(item, dict)
-                            and str(item.get("id")) == str(condition.get("id")))
-                ]
+                remaining = [item for item in current if not _pull_matches(item, condition)]
                 if len(remaining) != len(current):
                     merged[field] = remaining
                     changed = True
@@ -5385,6 +5394,21 @@ def test_step26_storage_limits_atomic_delete_bulk_clears():
         )
         spaced_dup = client.post("/api/vault/resumes",
                                  json={"title": "  cv NUMBER 1  ", "data": {"a": 1}})
+        assert spaced_dup.status_code == 409, (
+            "Step 26 failed: case/whitespace duplicate accepted"
+        )
+        rename_clash = client.patch(f"/api/vault/resumes/{ids[4]}",
+                                    json={"title": "cv number 0"})
+        assert rename_clash.status_code == 409, "Step 26 failed: rename collision accepted"
+        self_rename = client.patch(f"/api/vault/resumes/{ids[4]}",
+                                   json={"title": "CV Number 4"})
+        assert self_rename.status_code == 200, "Step 26 failed: self-rename rejected"
+        ok_rename = client.patch(f"/api/vault/resumes/{ids[4]}",
+                                 json={"title": "Fresh Name P3"})
+        assert ok_rename.status_code == 200 and ok_rename.json()["resume"]["title"] == "Fresh Name P3", (
+            "Step 26 failed: unique rename"
+        )
+
         # --- D. per-user maxStorageLimit override + hard ceiling 20 ----------
         fake_doc_store[uid]["maxStorageLimit"] = 20
         assert client.get("/api/vault").json()["maxStorageLimit"] == 20, (
@@ -5419,11 +5443,16 @@ def test_step26_storage_limits_atomic_delete_bulk_clears():
             "Step 26 failed: ceiling clamp (99 → 20)"
         )
         fake_doc_store[uid]["maxStorageLimit"] = "premium-ish"
+        assert client.get("/api/vault").json()["maxStorageLimit"] == 10, (
+            "Step 26 failed: malformed limit fallback"
+        )
+        del fake_doc_store[uid]["maxStorageLimit"]
+
         # --- E. savedJobs bucket — compose / dedupe / single delete / 409 ----
         job_card = {
             "title": "Data Analyst", "company": "Acme Corp", "location": "Bengaluru",
             "applyUrl": "https://jobs.example.com/1", "source": "adzuna",
-            "description": "Own the KPI dashboard suite.", "salaryDisplay": "₹6L - ₹12L",
+            "description": "Own the KPI dashboard suite.", "salary": "₹6L - ₹12L",
         }
         j1 = client.post("/api/vault/jobs", json=job_card)
         assert j1.status_code == 200, f"Step 26 failed: job save {j1.status_code}: {j1.text}"
@@ -5436,10 +5465,10 @@ def test_step26_storage_limits_atomic_delete_bulk_clears():
         assert "Acme Corp · Bengaluru · ₹6L - ₹12L" in job["text"], (
             "Step 26 failed: JD sub-line composition"
         )
-        # Dedupe by apply URL — bump-to-top, STABLE id, length unchanged.
+        # Dedupe by apply URL — bump-to-top, STABLE jobId, length unchanged.
         j2 = client.post("/api/vault/jobs", json={**job_card, "description": "Updated scope."})
-        assert j2.status_code == 200 and j2.json()["job"]["id"] == job["id"], (
-            "Step 26 failed: applyUrl dedupe (stable id)"
+        assert j2.status_code == 200 and j2.json()["job"]["jobId"] == job["jobId"], (
+            "Step 26 failed: applyUrl dedupe (stable jobId)"
         )
         assert len(j2.json()["savedJobs"]) == 1, "Step 26 failed: dedupe duplicated"
         # Second distinct job + 400 on a card with neither title nor description.
@@ -5453,7 +5482,7 @@ def test_step26_storage_limits_atomic_delete_bulk_clears():
             "Step 26 failed: empty job card"
         )
         # Atomic single-job $pull delete — siblings intact.
-        second_job_id = j3.json()["job"]["id"]
+        second_job_id = j3.json()["job"]["jobId"]
         jd = client.delete(f"/api/vault/jobs/{second_job_id}")
         assert jd.status_code == 200 and len(jd.json()["savedJobs"]) == 1, (
             "Step 26 failed: job delete"
@@ -5549,3 +5578,339 @@ def test_step26_storage_limits_atomic_delete_bulk_clears():
 
 
 test_step26_storage_limits_atomic_delete_bulk_clears()
+
+def test_step27_saved_jobs_phase5():
+    """Phase 5 verification — the savedJobs contract end-to-end: POST
+    /api/vault/jobs (jobId / matchScore / matched+missingSkills / status /
+    savedAt / appliedAt), the ATOMIC POST /api/sandhaan/save-both (job + JD
+    text in one request), the full status pipeline (Saved → Applied →
+    Interviewing → Rejected / Closed with first-Applied stamping), jobId
+    dedupe (re-save never downgrades a tracked status), the atomic single-job
+    $pull delete (Phase 5 jobId AND the legacy Phase 3 id), per-user
+    maxStorageLimit enforcement and the bulk clear."""
+    import copy
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import auth_routes
+    import auth_session
+    import vault_store
+
+    print("\n===== STEP 27: SAVED JOBS (PHASE 5) =====")
+
+    google_payload = {
+        "sub": "google-sub-phase5-jobs", "email": "jobs@example.com",
+        "given_name": "Jo", "family_name": "Berger", "name": "Jo Berger", "picture": "",
+    }
+    fake_user = {
+        "google_sub": google_payload["sub"], "email": google_payload["email"],
+        "name": google_payload["name"], "avatar_url": "",
+        "created_at": None, "last_login_at": None,
+    }
+    fake_user_store: dict = {}
+    fake_doc_store: dict = {}
+    fake_db = MagicMock()
+
+    async def fake_users_find_one(query, projection=None):
+        if query.get("google_sub") == fake_user["google_sub"]:
+            return copy.deepcopy(fake_user)
+        return None
+
+    async def fake_users_update_one(query, update, upsert=False):
+        merged = {**update.get("$setOnInsert", {}), **update.get("$set", {})}
+        fake_user_store.setdefault(query["google_sub"], merged)
+        return MagicMock()
+
+    async def fake_vault_find_one(query, projection=None):
+        doc = fake_doc_store.get(query.get("user_id"))
+        return copy.deepcopy(doc) if doc else None
+
+    async def fake_vault_replace_one(query, doc, upsert=False):
+        fake_doc_store[query["user_id"]] = copy.deepcopy(doc)
+        return MagicMock()
+
+    async def fake_vault_update_one(query, update, upsert=False):
+        uid = query.get("user_id")
+        doc = fake_doc_store.get(uid)
+        if doc is None:
+            if not upsert:
+                return MagicMock(modified_count=0)
+            doc = {}
+        merged = {**doc, **copy.deepcopy(update.get("$set", {}))}
+        changed = bool(update.get("$set"))
+
+        # $pull support incl. the Phase 5 $or condition (jobId + legacy id).
+        def _pull_matches(item, condition):
+            if not isinstance(item, dict) or not isinstance(condition, dict):
+                return False
+            if "$or" in condition:
+                return any(_pull_matches(item, sub) for sub in condition["$or"])
+            return all(
+                str(item.get(key)) == str(value)
+                for key, value in condition.items()
+                if not key.startswith("$")
+            )
+
+        for field, condition in (update.get("$pull") or {}).items():
+            current = merged.get(field)
+            if isinstance(current, list) and isinstance(condition, dict):
+                remaining = [item for item in current if not _pull_matches(item, condition)]
+                if len(remaining) != len(current):
+                    merged[field] = remaining
+                    changed = True
+        fake_doc_store[uid] = merged
+        return MagicMock(modified_count=1 if changed else 0)
+
+    fake_db.users.find_one = AsyncMock(side_effect=fake_users_find_one)
+    fake_db.users.update_one = AsyncMock(side_effect=fake_users_update_one)
+    fake_db.master_vault.find_one = AsyncMock(side_effect=fake_vault_find_one)
+    fake_db.master_vault.replace_one = AsyncMock(side_effect=fake_vault_replace_one)
+    fake_db.master_vault.update_one = AsyncMock(side_effect=fake_vault_update_one)
+    client = TestClient(app)
+    anon = TestClient(app)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        login = client.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert login.status_code == 200, f"Step 27 failed: login {login.status_code}"
+        uid = google_payload["sub"]
+
+        # --- 0. unauthenticated gates on the Phase 5 surfaces ----------------
+        assert anon.post("/api/vault/jobs", json={"title": "X"}).status_code == 401, (
+            "Step 27 failed: unauthenticated job save"
+        )
+        assert anon.post("/api/sandhaan/save-both", json={"title": "X"}).status_code == 401, (
+            "Step 27 failed: unauthenticated save-both"
+        )
+        assert anon.patch("/api/vault/jobs/x/status", json={"status": "Applied"}).status_code == 401, (
+            "Step 27 failed: unauthenticated status patch"
+        )
+
+        # --- A. POST /api/vault/jobs — the Phase 5 contract ------------------
+        card = {
+            "jobId": "adzuna-999",  # provider-native id (NOT a UUID — kept verbatim)
+            "title": "Data Analyst", "company": "Acme Corp", "location": "Bengaluru",
+            "applyUrl": "https://jobs.example.com/a1", "source": "adzuna",
+            "salary": "₹6L - ₹12L", "description": "Own the KPI dashboard suite.",
+            "matchScore": 82, "matchedSkills": ["Python", "SQL"], "missingSkills": ["Power BI"],
+        }
+        r1 = client.post("/api/vault/jobs", json=card)
+        assert r1.status_code == 200, f"Step 27 failed: job save {r1.status_code}: {r1.text}"
+        job = r1.json()["job"]
+        assert job["jobId"] == "adzuna-999", "Step 27 failed: provider jobId not kept verbatim"
+        assert job["status"] == "Saved" and job["appliedAt"] == "", (
+            "Step 27 failed: default status/appliedAt"
+        )
+        assert job["savedAt"], "Step 27 failed: savedAt missing"
+        assert job["matchScore"] == 82 and job["source"] == "adzuna", "Step 27 failed: match/source"
+        assert job["matchedSkills"] == ["Python", "SQL"] and job["missingSkills"] == ["Power BI"], (
+            "Step 27 failed: matched/missing skills"
+        )
+        assert job["applyUrl"] == card["applyUrl"] and job["salary"] == "₹6L - ₹12L", (
+            "Step 27 failed: applyUrl/salary"
+        )
+        # Deterministic JD text composition (the legacy save-jd recipe).
+        assert job["text"].splitlines()[0] == "Data Analyst", "Step 27 failed: JD title line"
+        assert "Acme Corp · Bengaluru · ₹6L - ₹12L" in job["text"], (
+            "Step 27 failed: JD sub-line composition"
+        )
+        assert len(r1.json()["savedJobs"]) == 1, "Step 27 failed: bucket after save"
+        served = client.get("/api/vault").json()
+        assert served["maxStorageLimit"] == 10, "Step 27 failed: default cap served"
+        assert len(served["vault"]["savedJobs"]) == 1, "Step 27 failed: GET serves savedJobs"
+        # --- B. Apply Now tracking save — POST with status "Applied" ----------
+        r3 = client.post("/api/vault/jobs", json={
+            "jobId": "adzuna-777", "title": "ML Engineer", "company": "Initech",
+            "location": "Remote", "applyUrl": "https://jobs.example.com/a3",
+            "source": "adzuna", "description": "Own the model serving stack.",
+            "matchScore": 64, "status": "Applied",
+        })
+        assert r3.status_code == 200, f"Step 27 failed: applied save {r3.text}"
+        assert r3.json()["job"]["status"] == "Applied", "Step 27 failed: Applied status"
+        assert r3.json()["job"]["appliedAt"], "Step 27 failed: appliedAt not stamped on Applied save"
+        # Invalid status on save → 400 with the allowed list.
+        bad_status = client.post("/api/vault/jobs", json={**card, "status": "Hired"})
+        assert bad_status.status_code == 400, "Step 27 failed: invalid save status"
+        assert "Saved" in bad_status.json()["detail"], "Step 27 failed: status error detail"
+
+        # --- C. jobId dedupe — stable identity, tracked status survives -------
+        # adzuna-999 is still "Saved"; a plain re-save (no status) refreshes
+        # content but NEVER downgrades / resets the tracking fields.
+        r2 = client.post("/api/vault/jobs", json={**card, "description": "Updated scope."})
+        assert r2.status_code == 200, f"Step 27 failed: re-save {r2.text}"
+        assert r2.json()["job"]["jobId"] == "adzuna-999", "Step 27 failed: jobId dedupe"
+        assert len(r2.json()["savedJobs"]) == 2, "Step 27 failed: dedupe duplicated"
+        assert r2.json()["job"]["status"] == "Saved", "Step 27 failed: re-save changed status"
+
+        # --- D. status pipeline: Saved → Applied → Interviewing → Rejected ---
+        patch_url = "/api/vault/jobs/adzuna-999/status"
+        p_applied = client.patch(patch_url, json={"status": "Applied"})
+        assert p_applied.status_code == 200, f"Step 27 failed: PATCH Applied {p_applied.text}"
+        assert p_applied.json()["job"]["status"] == "Applied", "Step 27 failed: Applied stage"
+        applied_stamp = p_applied.json()["job"]["appliedAt"]
+        assert applied_stamp, "Step 27 failed: appliedAt not stamped on first Applied marking"
+        p_interview = client.patch(patch_url, json={"status": "Interviewing"})
+        assert p_interview.status_code == 200 and (
+            p_interview.json()["job"]["status"] == "Interviewing"
+        ), "Step 27 failed: Interviewing stage"
+        assert p_interview.json()["job"]["appliedAt"] == applied_stamp, (
+            "Step 27 failed: later stage cleared appliedAt"
+        )
+        p_rejected = client.patch(patch_url, json={"status": "Rejected / Closed"})
+        assert p_rejected.status_code == 200 and (
+            p_rejected.json()["job"]["status"] == "Rejected / Closed"
+        ), "Step 27 failed: Rejected / Closed stage"
+        assert p_rejected.json()["job"]["appliedAt"] == applied_stamp, (
+            "Step 27 failed: Rejected stage cleared appliedAt"
+        )
+        # Position + jobId + savedAt survive the whole pipeline.
+        final_job = next(
+            item for item in p_rejected.json()["savedJobs"] if item["jobId"] == "adzuna-999"
+        )
+        assert final_job["savedAt"] == job["savedAt"], "Step 27 failed: savedAt drifted"
+        # Invalid status → 400; unknown jobId → 404.
+        assert client.patch(patch_url, json={"status": "Hired"}).status_code == 400, (
+            "Step 27 failed: invalid PATCH status"
+        )
+        assert client.patch(
+            "/api/vault/jobs/no-such-job/status", json={"status": "Applied"}
+        ).status_code == 404, "Step 27 failed: unknown jobId PATCH"
+        # Re-save AFTER the pipeline never downgrades the tracked status.
+        r4 = client.post("/api/vault/jobs", json=card)
+        assert r4.status_code == 200 and r4.json()["job"]["status"] == "Rejected / Closed", (
+            "Step 27 failed: re-save downgraded the tracked status"
+        )
+        assert r4.json()["job"]["appliedAt"] == applied_stamp, (
+            "Step 27 failed: re-save cleared appliedAt"
+        )
+        # --- E. POST /api/sandhaan/save-both — atomic job + JD save -----------
+        both_card = {
+            "jobId": "adzuna-555", "title": "Data Engineer", "company": "Globex",
+            "location": "Pune", "applyUrl": "https://jobs.example.com/a5",
+            "source": "adzuna", "salary": "₹10L - ₹16L",
+            "description": "Own the pipelines.", "matchScore": 71,
+            "matchedSkills": ["Python"], "missingSkills": ["Airflow"],
+        }
+        b1 = client.post("/api/sandhaan/save-both", json=both_card)
+        assert b1.status_code == 200, f"Step 27 failed: save-both {b1.status_code}: {b1.text}"
+        b_body = b1.json()
+        assert b_body["job"]["jobId"] == "adzuna-555", "Step 27 failed: save-both job"
+        assert b_body["job"]["status"] == "Saved", "Step 27 failed: save-both default status"
+        assert len(b_body["savedJobs"]) == 3, "Step 27 failed: save-both bucket length"
+        # The JD text landed in savedJDs (the legacy dedupe/bump rules).
+        assert len(b_body["savedJDs"]) == 1, "Step 27 failed: save-both JD bucket"
+        assert b_body["savedJDs"][0]["title"] == "Data Engineer", "Step 27 failed: JD title"
+        assert "Globex · Pune · ₹10L - ₹16L" in b_body["savedJDs"][0]["text"], (
+            "Step 27 failed: JD text composition"
+        )
+        # Re-save the EXACT same card — both buckets dedupe (no duplicates):
+        # the job bumps on jobId, the JD text on its normalized identity.
+        b2 = client.post("/api/sandhaan/save-both", json=dict(both_card))
+        assert b2.status_code == 200 and len(b2.json()["savedJobs"]) == 3, (
+            "Step 27 failed: save-both jobId dedupe"
+        )
+        assert len(b2.json()["savedJDs"]) == 1, "Step 27 failed: save-both JD dedupe"
+        # 400 on an empty card.
+        assert client.post("/api/sandhaan/save-both", json={"company": "NoTitle"}).status_code == 400, (
+            "Step 27 failed: save-both empty card"
+        )
+
+        # --- F. atomic single-job $pull delete (jobId) — siblings intact ------
+        personal_before = copy.deepcopy(
+            client.get("/api/vault").json()["vault"]["personalDetails"]
+        )
+        before_ids = {item["jobId"] for item in client.get("/api/vault").json()["vault"]["savedJobs"]}
+        d1 = client.delete("/api/vault/jobs/adzuna-555")
+        assert d1.status_code == 200, f"Step 27 failed: job delete {d1.text}"
+        assert d1.json()["deleted"] is True and d1.json()["deletedId"] == "adzuna-555", (
+            "Step 27 failed: delete response"
+        )
+        after_ids = {item["jobId"] for item in d1.json()["savedJobs"]}
+        assert after_ids == before_ids - {"adzuna-555"}, (
+            "Step 27 failed: delete removed the wrong jobs"
+        )
+        after_vault = client.get("/api/vault").json()["vault"]
+        assert after_vault["personalDetails"] == personal_before, (
+            "Step 27 failed: job delete touched the profile"
+        )
+        assert len(after_vault["savedJDs"]) == 1, "Step 27 failed: job delete touched savedJDs"
+        assert client.delete("/api/vault/jobs/no-such-job").status_code == 404, (
+            "Step 27 failed: unknown jobId delete"
+        )
+        # LEGACY Phase 3 shape (stored under `id`) stays deletable ($or match).
+        fake_doc_store[uid]["savedJobs"].append({
+            "id": "legacy-job-1", "title": "Legacy Analyst", "company": "OldCo",
+            "location": "Mumbai", "url": "https://jobs.example.com/legacy",
+            "source": "seeded_fallback", "salary": "", "text": "Legacy JD text.",
+            "updatedAt": "2026-12-24T00:00:00+00:00",
+        })
+        legacy_served = client.get("/api/vault").json()["vault"]["savedJobs"]
+        assert any(item["jobId"] == "legacy-job-1" for item in legacy_served), (
+            "Step 27 failed: legacy item not migrated to jobId on read"
+        )
+        d2 = client.delete("/api/vault/jobs/legacy-job-1")
+        assert d2.status_code == 200 and len(d2.json()["savedJobs"]) == 2, (
+            "Step 27 failed: legacy-id delete"
+        )
+        # --- G. maxStorageLimit enforcement (per-user override) ---------------
+        # Bucket holds adzuna-999 + adzuna-777; override the cap to 3 → the
+        # 3rd insert succeeds, the 4th is a CLEAN 409 (never a silent FIFO).
+        fake_doc_store[uid]["maxStorageLimit"] = 3
+        g1 = client.post("/api/vault/jobs", json={
+            "jobId": "adzuna-666", "title": "Ceiling Job A", "company": "CapCo",
+            "location": "Delhi", "applyUrl": "https://jobs.example.com/a6",
+            "description": "Ceiling filler A.",
+        })
+        assert g1.status_code == 200 and len(g1.json()["savedJobs"]) == 3, (
+            "Step 27 failed: fill to the per-user cap"
+        )
+        g2 = client.post("/api/vault/jobs", json={
+            "jobId": "adzuna-667", "title": "Ceiling Job B", "company": "CapCo",
+            "location": "Delhi", "applyUrl": "https://jobs.example.com/a7",
+            "description": "Ceiling filler B.",
+        })
+        assert g2.status_code == 409 and "full" in g2.json()["detail"].lower(), (
+            "Step 27 failed: full savedJobs bucket"
+        )
+        # A dedupe bump still works on a FULL bucket (match, not insert) —
+        # adzuna-999 already exists, so this refreshes it without growing.
+        g3 = client.post("/api/vault/jobs", json={**card, "description": "Bump on full."})
+        assert g3.status_code == 200 and len(g3.json()["savedJobs"]) == 3, (
+            "Step 27 failed: bump-on-full rejected"
+        )
+        del fake_doc_store[uid]["maxStorageLimit"]
+
+        # --- H. bulk clear — ONLY savedJobs emptied ---------------------------
+        c1 = client.delete("/api/vault/jobs")
+        assert c1.status_code == 200, f"Step 27 failed: bulk clear {c1.text}"
+        c_body = c1.json()
+        assert c_body["bucket"] == "jobs" and c_body["cleared"] is True, (
+            "Step 27 failed: bulk clear response"
+        )
+        assert c_body["savedJobs"] == [], "Step 27 failed: bulk clear bucket"
+        assert len(c_body["savedJDs"]) == 1, "Step 27 failed: bulk clear touched savedJDs"
+        assert c_body["savedResumes"] == [] and c_body["savedCoverLetters"] == [], (
+            "Step 27 failed: unexpected other-bucket state"
+        )
+        final_vault = client.get("/api/vault").json()["vault"]
+        assert final_vault["savedJobs"] == [], "Step 27 failed: clear not persisted"
+        assert final_vault["personalDetails"] == personal_before, (
+            "Step 27 failed: bulk clear touched the profile"
+        )
+
+    print(
+        "POST /api/vault/jobs: Phase 5 contract (provider jobId verbatim, matchScore, matched/"
+        "missingSkills, status Saved + savedAt/appliedAt defaults, deterministic JD text) OK | "
+        "Apply-Now save (status Applied stamps appliedAt; invalid status 400) OK | "
+        "jobId dedupe (stable identity, re-save never downgrades the tracked status) OK | "
+        "status pipeline Saved → Applied → Interviewing → Rejected / Closed (first-Applied "
+        "stamp survives later stages; 400 invalid / 404 unknown) OK | "
+        "save-both: atomic job + JD write, dual dedupe, 400 empty card OK | "
+        "atomic $pull delete (jobId + legacy id migration; siblings + profile + savedJDs intact) OK | "
+        "maxStorageLimit per-user override (fill → clean 409, bump-on-full allowed) OK | "
+        "bulk clear (one bucket only) OK"
+    )
+
+
+test_step27_saved_jobs_phase5()
