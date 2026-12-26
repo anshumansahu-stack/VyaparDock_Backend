@@ -121,7 +121,24 @@ class AnalyseResponse(BaseModel):
     )
     job_title: str | None = Field(
         default=None,
-        description="Job title used for the analysis (form override or heuristic).",
+        description=(
+            "Job title used for the analysis — the explicit form override when "
+            "provided, else the deterministically extracted title, else None "
+            "(Phase 6: the hardcoded 'Data Analyst' fallback is gone, so the "
+            "frontend hides the Target Role badge cleanly when no title can be "
+            "reliably inferred)."
+        ),
+    )
+    extractedJobTitle: str | None = Field(
+        default=None,
+        description=(
+            "Phase 6 — the job title extracted directly from the pasted JD "
+            "text via deterministic header/pattern extraction ('Job Title: X' "
+            "labels, 'hiring [X]' phrases, heading-style first lines such as "
+            "'Technical Executive — Young Professional Programme'). None when "
+            "no title can be reliably inferred or an explicit override was "
+            "supplied — never a fabricated role."
+        ),
     )
     jd_skill_count: int = Field(
         ...,

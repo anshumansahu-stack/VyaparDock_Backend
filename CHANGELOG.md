@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## 2026-12-26
 
+### Changed — Phase 6 (Final Polish): Dynamic JD Title Extraction (extractedJobTitle — the hardcoded "Data Analyst" fallback is GONE)
+
+- `main.py`: **`_guess_job_title` REPLACED by the deterministic `extract_job_title`** — the legacy heuristic ended with a hardcoded `"Data Analyst"` fallback (a fabricated role shown as "Target Role: Data Analyst" on every title-less JD). The new extractor runs THREE strictly ordered, zero-invention patterns on the RAW `job_description` (clean_text strips the punctuation/casing/clause structure the patterns need): (1) label lines — `Job Title:` / `Job Role:` / `Position:` / `Role:` / `Designation:` / `Title:` (first wins); (2) hiring phrases — "we are hiring [X]", "is hiring [X]", "hiring for [X]", "role of [X]", "position of [X]", "seeking [X]", "looking for [X]" (title runs to the next preposition/punctuation boundary); (3) heading-style first lines — the UIDAI multi-track case ("Technical Executive — Young Professional Programme"): ≤100 chars, ≤12 words, no terminal sentence punctuation, no body-copy stopwords, no emails/URLs. Every candidate is a verbatim slice of the JD — nothing is ever invented.
+- `main.py` (/analyse endpoints): an explicit `job_title` form override always wins; otherwise the title is the deterministic extraction; **`job_title` and the NEW `extractedJobTitle` field both stay `None` when nothing can be reliably inferred** — the frontend hides the Target Role badge cleanly instead of showing a fake fallback. Saved Jobs / JD Storage handoffs ride the composed JD's first line (the saved title) through pattern 3 automatically.
+- `pipeline/step5_schemas.py`: **`AnalyseResponse.extractedJobTitle: str | None`** — the JD-extracted title (None under an explicit override or when no title is reliably inferable); `job_title` now documents the override → extraction → None chain.
+- `pipeline/test.py`: **NEW Step 29** (`test_step29_dynamic_jd_title_extraction`): heading-first-line extraction on the UIDAI multi-track JD · label-line extraction ("Position: ML Engineer" / "Role: Backend Developer") · hiring-phrase extraction ("We are hiring a Data Analyst in Bengaluru") · the CLEAN None fallback on body-only JDs (asserts `job_title != "Data Analyst"` — the fake fallback can never regress) · explicit override wins (extractedJobTitle None) · unit-level garbage degradation ("", email line → ""). (Test JDs carry real skill terms — /analyse 422s on a skill-less JD.)
+
+### Verification
+
+- `pipeline/test.py` Steps 1–29 → **exit 0** in `vyapardock_env`.
+- Frontend counterpart: `npm run build` exit 0 · `npx eslint` on all 20 modified/created files exit 0 (see the VyaparDock CHANGELOG).
+
+## 2026-12-26
+
 ### Added — Phase 5 (Final Polish): Saved Job Resume Provenance (appliedResumeId / appliedResumeTitle)
 
 - `auth_vault_schemas.py`: **`SavedJobItem` grew the resume-version provenance pair** — `appliedResumeId` + `appliedResumeTitle` (the Vault resume file the user submitted with the application; blank until an explicit PATCH records it — never invented). `UpdateJobStatusRequest` (the `PATCH /api/vault/jobs/{jobId}/status` body) grew the same two OPTIONAL fields.

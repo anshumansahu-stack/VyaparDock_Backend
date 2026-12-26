@@ -6181,3 +6181,114 @@ def test_step28_saved_job_resume_provenance():
 
 
 test_step28_saved_job_resume_provenance()
+
+
+def test_step29_dynamic_jd_title_extraction():
+    """Phase 6 (Task 2) — dynamic JD title extraction on /analyse: the
+    hardcoded 'Data Analyst' fallback is GONE. extractedJobTitle is filled
+    deterministically from the JD text (heading-style first lines like the
+    UIDAI 'Technical Executive — Young Professional Programme', explicit
+    'Position:'/'Role:' label lines and 'we are hiring [X]' phrases) and
+    stays a CLEAN None when no title can be reliably inferred (the frontend
+    hides the Target Role badge instead of showing a fabricated role). An
+    explicit job_title form override always wins."""
+    from main import extract_job_title
+
+    print("\n===== STEP 29: DYNAMIC JD TITLE EXTRACTION (PHASE 6) =====")
+    client = TestClient(app)
+    resume_text = (
+        "Anshuman Sharma\nanshuman@example.com\n+91 9876543210\n"
+        "Built data pipelines with Python and SQL.\n"
+        "Led analytics projects with clear reporting."
+    )
+
+    def analyse(jd, job_title=None):
+        data = {"resume_text": resume_text, "job_description": jd}
+        if job_title is not None:
+            data["job_title"] = job_title
+        return client.post("/analyse", data=data)
+
+    # --- A. heading-style first line (the UIDAI multi-track JD) --------------
+    # (the JD carries real skill terms — /analyse 422s on a skill-less JD)
+    uidai_jd = (
+        "Technical Executive — Young Professional Programme\n"
+        "The candidate will support the Office through data reporting,\n"
+        "documentation and stakeholder coordination.\n"
+        "Requirements: good communication skills and attention to detail.\n"
+        "Working knowledge of Python and SQL is an added advantage."
+    )
+    r1 = analyse(uidai_jd)
+    assert r1.status_code == 200, f"Step 29 failed: analyse {r1.status_code}: {r1.text}"
+    b1 = r1.json()
+    assert b1["extractedJobTitle"] == "Technical Executive — Young Professional Programme", (
+        f"Step 29 failed: first-line heading extraction -> {b1.get('extractedJobTitle')!r}"
+    )
+    assert b1["job_title"] == b1["extractedJobTitle"], (
+        "Step 29 failed: job_title should mirror the extracted title"
+    )
+
+    # --- B. explicit label line ("Position: X") ------------------------------
+    b2 = analyse("Join our growing team.\nPosition: ML Engineer\n"
+                 "You will own the model serving stack end to end.\n"
+                 "Strong Python and Docker experience is required.").json()
+    assert b2["extractedJobTitle"] == "ML Engineer", (
+        f"Step 29 failed: label-line extraction -> {b2.get('extractedJobTitle')!r}"
+    )
+    # "Role: X" label variant on a mid-document line.
+    b2b = analyse("About the opening below.\nRole: Backend Developer\n"
+                  "You will build APIs for millions of users.\n"
+                  "Proficiency in Python and SQL is expected.").json()
+    assert b2b["extractedJobTitle"] == "Backend Developer", (
+        f"Step 29 failed: Role: label extraction -> {b2b.get('extractedJobTitle')!r}"
+    )
+
+    # --- C. hiring phrase ("we are hiring a X in <city>") --------------------
+    b3 = analyse("We are hiring a Data Analyst in Bengaluru.\n"
+                 "You will own the KPI dashboard suite for the business team.\n"
+                 "Strong SQL and Python skills are required.").json()
+    assert b3["extractedJobTitle"] == "Data Analyst", (
+        f"Step 29 failed: hiring-phrase extraction -> {b3.get('extractedJobTitle')!r}"
+    )
+
+    # --- D. CLEAN None fallback — body-only JD, nothing reliable -------------
+    body_only_jd = (
+        "The successful candidate will work on reporting, analysis and\n"
+        "stakeholder communication with the analytics team and will be\n"
+        "responsible for preparing dashboards, documentation and periodic\n"
+        "reviews for the department leadership team every single week.\n"
+        "The team builds its reports with SQL and Python every day."
+    )
+    b4 = analyse(body_only_jd).json()
+    assert b4["extractedJobTitle"] is None, (
+        f"Step 29 failed: expected clean None -> {b4.get('extractedJobTitle')!r}"
+    )
+    assert b4["job_title"] is None, (
+        f"Step 29 failed: job_title must be None (no fake fallback) -> {b4.get('job_title')!r}"
+    )
+    assert b4["job_title"] != "Data Analyst", (
+        "Step 29 failed: the hardcoded Data Analyst fallback is still present"
+    )
+
+    # --- E. explicit form override wins; extraction stays None ---------------
+    b5 = analyse(uidai_jd, job_title="DevRel Specialist").json()
+    assert b5["job_title"] == "DevRel Specialist", "Step 29 failed: override not honoured"
+    assert b5["extractedJobTitle"] is None, (
+        "Step 29 failed: extractedJobTitle should stay None under an override"
+    )
+
+    # --- F. unit level — garbage inputs degrade to "" (never invented) -------
+    assert extract_job_title("") == "", "Step 29 failed: empty JD"
+    assert extract_job_title("Contact us at jobs@company.com for more details.") == "", (
+        "Step 29 failed: email line accepted as a title"
+    )
+
+    print(
+        "extractedJobTitle: heading first line (UIDAI 'Technical Executive — Young "
+        "Professional Programme') + label lines ('Position:' / 'Role:') + hiring "
+        "phrases ('we are hiring a Data Analyst in …') OK | "
+        "clean None fallback on body-only JDs (no hardcoded 'Data Analyst') OK | "
+        "explicit override wins (extractedJobTitle None) OK"
+    )
+
+
+test_step29_dynamic_jd_title_extraction()

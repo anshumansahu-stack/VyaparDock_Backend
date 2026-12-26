@@ -104,20 +104,90 @@ def _dedupe(items: list[str]) -> list[str]:
     return unique
 
 
-def _guess_job_title(cleaned_jd: str) -> str:
-    """Best-effort job title extraction from the cleaned JD text."""
-    match = re.search(
-        r"\b(?:hiring|seeking|role of|position of)\s+(?:a|an|the)\s+([A-Za-z][A-Za-z0-9 &,\-]*)",
-        cleaned_jd,
-        re.IGNORECASE,
-    )
+# --- Phase 6 (Task 2) — DYNAMIC JD title extraction -------------------------
+# Deterministic, zero-invention job-title extraction from the pasted JD text.
+# The legacy heuristic ended with a hardcoded "Data Analyst" fallback — a
+# FABRICATED role shown as "Target Role: Data Analyst" on every JD without an
+# obvious title. Phase 6 replaces it with three strictly ordered patterns and
+# a CLEAN empty result when no title can be reliably inferred (the frontend
+# then HIDES the Target Role badge instead of showing a fake one):
+#   1. Label lines   — "Job Title: X" / "Position: X" / "Role: X" /
+#                      "Designation: X" / "Title: X" (any line, first wins);
+#   2. Hiring phrases — "we are hiring [X]", "is hiring [X]", "hiring for
+#                      [X]", "role of [X]", "position of [X]", "seeking
+#                      [X]", "looking for [X]" — the title runs up to the
+#                      next preposition/punctuation boundary;
+#   3. First-line heading — a short heading-style first line (e.g. the
+#                      UIDAI JD's "Technical Executive — Young Professional
+#                      Programme"): ≤ 100 chars, ≤ 12 words, no terminal
+#                      sentence punctuation, no body-copy stopwords, no
+#                      emails/URLs.
+# Nothing is ever invented: every candidate is a verbatim slice of the JD.
+_JOB_TITLE_LABEL_RE = re.compile(
+    r"^\s*(?:job\s*title|job\s*role|position|role|designation|title)\s*[:\-\u2013]\s*(.{3,100})$",
+    re.IGNORECASE,
+)
+_HIRING_TITLE_RE = re.compile(
+    r"\b(?:we\s+are\s+hiring|is\s+hiring|are\s+hiring|now\s+hiring|hiring\s+for"
+    r"|role\s+of|position\s+of|seeking|looking\s+for)\s+"
+    r"(?:an?\s+|the\s+)?(.{3,100}?)"
+    r"(?=\s+(?:in|at|for|to|with|on|who|which|and|but)\b|[.,;!?\n]|$)",
+    re.IGNORECASE,
+)
+# Body-copy signals that disqualify a first line as a role heading.
+_TITLE_LINE_STOPWORDS_RE = re.compile(
+    r"\b(?:we|you|our|the|and|will|should|must|ability|experience|years|"
+    r"responsibilities|requirements|qualifications|job\s+description|about)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_title_candidate(raw: str) -> str:
+    """Clamp a raw title candidate to a displayable, verbatim-safe string."""
+    candidate = re.sub(r"\s+", " ", str(raw or "")).strip()
+    candidate = candidate.strip(" \t-–—:;,|")
+    if not (3 <= len(candidate) <= 100):
+        return ""
+    if len(candidate.split()) > 14:
+        return ""
+    if "@" in candidate or "http" in candidate.lower():
+        return ""
+    return candidate
+
+
+def extract_job_title(cleaned_jd: str) -> str:
+    """Deterministic JD title extraction — '' when nothing is reliable."""
+    lines = [line.strip() for line in str(cleaned_jd or "").splitlines() if line.strip()]
+    # 1. Explicit label lines ("Job Title: X" / "Position: X" / ...).
+    for line in lines:
+        match = _JOB_TITLE_LABEL_RE.match(line)
+        if match:
+            candidate = _clean_title_candidate(match.group(1))
+            if candidate:
+                return candidate
+    # 2. Hiring phrases in the JD head (titles live near the top).
+    head = "\n".join(lines[:15])
+    match = _HIRING_TITLE_RE.search(head)
     if match:
-        return match.group(1).strip()
-    tokens = cleaned_jd.split()
-    for index in range(len(tokens) - 1):
-        if tokens[index][:1].isupper() and tokens[index + 1][:1].isupper():
-            return " ".join(tokens[index : index + 2])
-    return "Data Analyst"
+        candidate = _clean_title_candidate(match.group(1))
+        if candidate:
+            return candidate
+    # 3. Heading-style first line (e.g. "Technical Executive — Young
+    #    Professional Programme") — strict heading shape, never body copy.
+    if lines:
+        first = lines[0].lstrip("#").strip()
+        if (
+            len(first) <= 100
+            and len(first.split()) <= 12
+            and not first.endswith((".", ":", ";", "!"))
+            and not _TITLE_LINE_STOPWORDS_RE.search(first)
+            and "@" not in first
+            and "http" not in first.lower()
+        ):
+            candidate = _clean_title_candidate(first)
+            if candidate:
+                return candidate
+    return ""
 
 
 @asynccontextmanager
@@ -356,10 +426,25 @@ async def analyse_resume(
     matched_skill_count = len(matched_skills)
     jd_skill_count = matched_skill_count + len(missing_skills)
 
-    if not job_title or not job_title.strip():
-        job_title = _guess_job_title(cleaned_jd)
+    # Phase 6 (Task 2) — dynamic JD title extraction. The hardcoded
+    # "Data Analyst" fallback is GONE: an explicit form override always wins;
+    # otherwise the title is extracted deterministically from the JD text and
+    # stays None when nothing can be reliably inferred (the frontend hides the
+    # Target Role badge cleanly instead of showing a fabricated role).
+    # NOTE: extraction runs on the RAW job_description — clean_text strips
+    # punctuation/casing/clause structure ("Position: X" labels, the em-dash
+    # heading, preposition boundaries), which the deterministic patterns need.
+    explicit_title = (job_title or "").strip()
+    if explicit_title:
+        final_job_title = explicit_title
+        extracted_title = None
+    else:
+        extracted = extract_job_title(job_description)
+        final_job_title = extracted or None
+        extracted_title = extracted or None
 
     return AnalyseResponse(
+        extractedJobTitle=extracted_title,
         score=primary_score,
         secondary_score=secondary_score,
         scoring_method=scoring_method,
@@ -375,7 +460,7 @@ async def analyse_resume(
             total_jd_skills=jd_skill_count,
             matched_jd_skills=matched_skill_count,
         ),
-        job_title=job_title,
+        job_title=final_job_title,
         jd_skill_count=jd_skill_count,
         matched_skill_count=matched_skill_count,
         resume_char_count=len(resume_source_text),
