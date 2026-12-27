@@ -575,18 +575,14 @@ SEED_JOBS: List[Dict[str, Any]] = _build_seed_jobs()
 # ---------------------------------------------------------------------------
 # Adzuna connector (Phase 3A requirement 3) — optional, graceful fallback
 # ---------------------------------------------------------------------------
-# ``vyapardock_env`` currently ships ``httpx2`` (the API-identical fork FastAPI's
-# TestClient uses); the ``httpx`` package is preferred when present so the
-# module also works in a stock environment. When NEITHER is importable the
-# connector simply reports "unconfigured" and the seeded fallback serves every
-# request — Sandhaan never hard-depends on the upstream provider.
-try:  # pragma: no cover - environment-dependent import shim
+# ``httpx`` (pinned in requirements.txt) is the ONE HTTP client of the
+# connectors. When it is not importable (a stripped dev environment) the
+# connector simply reports "unconfigured" and the seeded fallback serves
+# every request — Sandhaan never hard-depends on the upstream provider.
+try:  # pragma: no cover - environment-dependent import
     import httpx as _httpx
 except ModuleNotFoundError:  # pragma: no cover
-    try:
-        import httpx2 as _httpx  # type: ignore[no-redef]
-    except ModuleNotFoundError:
-        _httpx = None
+    _httpx = None
 
 ADZUNA_SEARCH_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
 ADZUNA_RESULTS_PER_PAGE = 30

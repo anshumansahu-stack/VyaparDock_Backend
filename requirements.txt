@@ -19,8 +19,8 @@ certifi>=2024.2.2
 google-auth>=2.63.7
 PyJWT>=2.15.1
 requests>=2.34.2
-# Phase 3A — optional async HTTP for the Adzuna connector (POST /api/sandhaan/search).
-# sandhaan_engine imports `httpx` and falls back to `httpx2` (the API-identical fork
-# vyapardock_env currently ships, which also backs FastAPI's TestClient); with neither
-# installed the connector degrades to the seeded fallback dataset.
+# Milestone 3A — async HTTP for the Sandhaan job connectors (Jooble + Adzuna,
+# POST /api/sandhaan/search). sandhaan_engine imports `httpx` (AsyncClient);
+# when httpx is not importable in a stripped environment the connectors report
+# "unconfigured" and the seeded Indian fallback dataset serves every request.
 httpx>=0.27.0
