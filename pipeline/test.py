@@ -1094,6 +1094,43 @@ def test_step11_google_auth_vault_and_completion():
             "Step 11 failed: vault still reachable after logout"
         )
 
+    # --- 5. REDIRECT-FIX: POST /api/auth/google/redirect — the Google GIS
+    #         ux_mode='redirect' form_post callback. Same verify/upsert/cookie
+    #         pipeline as the JSON endpoint, but the credential rides as
+    #         application/x-www-form-urlencoded and the answer is 303 →
+    #         {FRONTEND_URL}/vault with the session cookie attached.
+    os.environ["FRONTEND_URL"] = "https://vyapar-dock.vercel.app"
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        client.cookies.clear()
+        # follow_redirects=False: the 303 target is a cross-origin SPA URL —
+        # the contract under test is the redirect itself, never the landing GET.
+        redirect = client.post(
+            "/api/auth/google/redirect",
+            data={"credential": "mocked-id-token"},
+            follow_redirects=False,
+        )
+        assert redirect.status_code == 303, (
+            f"Step 11 failed: redirect login {redirect.status_code}: {redirect.text}"
+        )
+        assert redirect.headers["location"] == "https://vyapar-dock.vercel.app/vault", (
+            f"Step 11 failed: redirect location {redirect.headers.get('location')!r}"
+        )
+        assert SESSION_COOKIE_NAME in client.cookies, (
+            "Step 11 failed: redirect login did not set the session cookie"
+        )
+        # The form contract is real: a JSON body (the old endpoint's shape)
+        # is NOT accepted here — FastAPI answers 422 for a missing form field.
+        assert client.post(
+            "/api/auth/google/redirect",
+            json={"credential": "mocked-id-token"},
+            follow_redirects=False,
+        ).status_code == 422, "Step 11 failed: redirect endpoint accepted a JSON body"
+    os.environ.pop("FRONTEND_URL", None)
+
     print(f"google baseline: firstname={personal['firstname']!r} lastname={personal['lastname']!r} "
           f"→ completion {compute_completion(first_vault)}% ({completion_band(compute_completion(first_vault))})")
     print(f"canonical vault skills: {cleaned['technicalSkills'][0]['skillList']} / "
@@ -1103,7 +1140,8 @@ def test_step11_google_auth_vault_and_completion():
           f"{compute_completion(sanitize_vault_payload(full_payload))}%")
     print(f"HTTP round-trip: login={login.status_code} get={fetched.status_code} "
           f"put={put.status_code} trim={trimmed.status_code} me={me.status_code} "
-          f"logout={out.status_code} post-logout={client.get('/api/vault').status_code}")
+          f"logout={out.status_code} post-logout={client.get('/api/vault').status_code} "
+          f"redirect={redirect.status_code} → {redirect.headers['location']}")
 
 
 test_step11_google_auth_vault_and_completion()

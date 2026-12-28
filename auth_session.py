@@ -5,6 +5,9 @@ Subphase 2B — shared by ``auth_routes.py`` (login / me / logout) and
 read from the environment AT CALL TIME so tests can flip them per-run:
 
   GOOGLE_CLIENT_ID      required for ``POST /api/auth/google``
+  FRONTEND_URL          where ``POST /api/auth/google/redirect`` sends the
+                        browser after the 303 (default http://localhost:5173;
+                        production sets https://vyapar-dock.vercel.app)
   JWT_SECRET_KEY        required to sign / verify session tokens
   JWT_COOKIE_SECURE     '1' → Secure cookie (default '0' for local http dev)
   JWT_COOKIE_SAMESITE   'lax' (default) | 'none' | 'strict' — production
@@ -58,6 +61,18 @@ def get_jwt_secret() -> str:
 def get_google_client_id() -> str:
     """Return the configured ``GOOGLE_CLIENT_ID`` ('' when unconfigured)."""
     return (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
+
+
+def get_frontend_url() -> str:
+    """Return the configured ``FRONTEND_URL`` (no trailing slash).
+
+    Landing target of the ``POST /api/auth/google/redirect`` 303 — the SPA
+    origin (https://vyapar-dock.vercel.app in production, http://localhost:5173
+    in local dev). Read AT CALL TIME so tests can flip it per-run (the same
+    convention as every other setting in this module).
+    """
+    value = (os.getenv("FRONTEND_URL") or "http://localhost:5173").strip()
+    return value.rstrip("/")
 
 
 def _cookie_samesite() -> str:

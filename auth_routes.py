@@ -5,6 +5,11 @@ and logout.
       document, initialize the master_vault on FIRST login (personalDetails
       auto-extracted from the Google payload), issue the HTTP-only
       SameSite=Lax session JWT cookie and return { user, vault, completion }.
+  POST /api/auth/google/redirect — the SAME verify/upsert/cookie pipeline for
+      the Google GIS ``ux_mode='redirect'`` form_post callback (the credential
+      arrives as ``application/x-www-form-urlencoded`` ``credential=...``);
+      answers 303 → {FRONTEND_URL}/vault so the browser lands authenticated.
+      Kept separate so the JSON endpoint (and its tests/clients) stay intact.
   GET  /api/auth/me     — validate the cookie, return { user, vault, completion }.
   POST /api/auth/logout — clear the session cookie cleanly.
 """
@@ -14,12 +19,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Response
+from fastapi.responses import RedirectResponse
 
 from auth_session import (
     clear_session_cookie,
     create_session_token,
     get_current_user,
+    get_frontend_url,
     set_session_cookie,
     verify_google_id_token,
 )
@@ -111,6 +118,32 @@ async def google_login(
         completion=completion,
         band=completion_band(completion),
     )
+
+
+@router.post("/api/auth/google/redirect")
+async def google_login_redirect(credential: str = Form(...)) -> RedirectResponse:
+    """Google GIS ``ux_mode='redirect'`` form_post callback (REDIRECT-FIX).
+
+    ``<GoogleLogin ux_mode='redirect' login_uri=...>`` makes Google POST the
+    credential response (``application/x-www-form-urlencoded``, field
+    ``credential``) straight to ``login_uri`` — pointing that at this endpoint
+    keeps the handoff OFF the Vercel static frontend (which answers 405 to
+    POST) and onto FastAPI. Runs the exact same verify → upsert → first-login
+    vault init → HTTP-only session cookie pipeline as ``POST
+    /api/auth/google``, then answers ``303 See Other`` → ``{FRONTEND_URL}/vault``
+    so the browser lands on the vault page already authenticated (303 forces
+    the follow-up GET, carrying the Set-Cookie header).
+    """
+    payload = verify_google_id_token(credential)
+    user = await _upsert_google_user(payload)
+    google_sub = str(payload["sub"])
+    await _get_or_initialize_vault(google_sub, payload)
+    response = RedirectResponse(
+        url=f"{get_frontend_url()}/vault",
+        status_code=303,
+    )
+    set_session_cookie(response, create_session_token(google_sub, user.get("email", "")))
+    return response
 
 
 @router.get("/api/auth/me", response_model=AuthSessionResponse)
