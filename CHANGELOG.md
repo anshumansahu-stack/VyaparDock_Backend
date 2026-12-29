@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-12-29
+
+### Added — VECTOR-PDF Extraction Verification (Step 30) + Extractor Hardening Audit
+
+- **`pipeline/test.py` Step 30 (`test_step30_vector_pdf_roundtrip_extraction`):** the sequential vector-PDF round-trip gate for the frontend `@react-pdf/renderer` migration (the "Download PDF ↓" button now emits a TRUE vector PDF — built-in Times-Roman/Helvetica families → deterministic `ToUnicode` maps, zero rasterization, zero `window.print()`). The step synthesizes an A4 resume PDF with real embedded text streams (PyMuPDF `insert_text` — the same class of vector text layer `@react-pdf/renderer` writes), runs it through the production `extract_text_from_pdf` 4-stage fallback chain and asserts the candidate name, all six section titles (Education / Experience / Projects / Technical Skills / Positions of Responsibility / Achievements), experience + project bullets, canonical skills (MySQL, Node.js, Power BI) and contact fragments (email, phone, project proof URL) extract VERBATIM — with zero garbled glyphs (no Cc/Co/Cf control, private-use or format characters beyond the extractor's own structural `\n`/`\t`, no `\ufffe`/`\x00` sentinels). Fully offline: no network, no AI gateway.
+- **Extractor hardening audit (no code change needed):** `/karman_o_meter` → `extract_text_from_pdf` (`pipeline/step1_pdfExtractor.py`) verified as ALREADY the hardened 4-stage chain (layout-aware PyMuPDF span geometry → plain PyMuPDF `get_text(sort=True)` → layout-aware pdfplumber character boxes → plain pdfplumber `extract_text()`), with NFKC normalization, column/region reading-order reconstruction, native Skia/Chrome subsetted-CID `ToUnicode` decoding and the 30-alphanumeric readability gate; `pymupdf` 2.2 + `pdfplumber` 0.11.10 both present in `vyapardock_env` (`requirements.txt` already pins `pymupdf>=1.24.0` + `pdfplumber>=0.11.0`). Step 30 locks the vector-PDF contract against regressions.
+- **Verification:** `pipeline/test.py` Steps 1–30 → **exit 0** in `vyapardock_env` (Step 30: 6528-byte synthesized vector PDF → 886 chars extracted, 22 required fragments verified, zero garbled glyphs).
+
 ## 2026-12-26
 
 ### Changed — Milestone 7 (Probing, Repository Organization & Documentation Purification)

@@ -6421,3 +6421,145 @@ def test_step29_dynamic_jd_title_extraction():
 
 
 test_step29_dynamic_jd_title_extraction()
+
+
+## Step 30: VECTOR-PDF round-trip — the frontend "Download PDF ↓" now emits a
+##          TRUE vector PDF via @react-pdf/renderer (built-in Times-Roman /
+##          Helvetica families → deterministic ToUnicode maps, zero
+##          rasterization, zero window.print()). This step proves the backend
+##          extraction chain reads such a document end-to-end: it synthesizes
+##          an A4 resume PDF with real embedded text streams (PyMuPDF
+##          insert_text — the same class of vector text layer
+##          @react-pdf/renderer writes), runs it through the production
+##          extract_text_from_pdf fallback chain and asserts the candidate
+##          name, section titles, experience bullets, canonical skills and
+##          contact links come back with ZERO garbled characters. Fully
+##          offline — no network, no AI gateway.
+def test_step30_vector_pdf_roundtrip_extraction():
+    """VECTOR-PDF — generate → extract → assert, fully offline."""
+    import unicodedata
+
+    import pymupdf
+
+    from step1_pdfExtractor import extract_text_from_pdf
+
+    print("\n===== STEP 30: VECTOR PDF ROUND-TRIP EXTRACTION =====")
+
+    # --- 1. Synthesize a vector resume PDF (A4 portrait, real text streams) --
+    header_lines = [
+        ("ADA LOVELACE", 16),
+        ("Senior Software Engineer · Analytical Engines Ltd", 10),
+        ("London | +91 9078678052 | ada.lovelace@example.com | GitHub | LinkedIn", 9),
+    ]
+    section_blocks = [
+        ("Education", [
+            "• NIT Warangal",
+            "B.Tech Computer Science  CBSE",
+            "Jul 2023 - Present",
+            "CGPA: 6.15",
+        ]),
+        ("Experience", [
+            "• NALCO Operations Intern",
+            "Summer Intern",
+            "May 2025 - Jun 2025",
+            "Damanjodi , Odisha",
+            "- Monitored boiler operations and logged shift telemetry",
+            "- Drafted the daily production safety report",
+        ]),
+        ("Projects", [
+            "• Briefly GenAI Assistant",
+            "Python, FastAPI, PostgreSQL",
+            "Jan 2025 - Mar 2025",
+            "- Grounded RAG assistant over course material",
+            "https://github.com/example/briefly-genai",
+        ]),
+        ("Technical Skills", [
+            "Languages: Python, SQL, C++",
+            "Tools: MySQL, Node.js, Power BI",
+        ]),
+        ("Positions of Responsibility", [
+            "• General Secretary",
+            "Spring Spree Cultural Fest",
+            "Aug 2024 - Mar 2025",
+            "- Led a 40-member organising committee",
+        ]),
+        ("Achievements", [
+            "Smart India Hackathon : Finalist 2024",
+            "IBM SQL Course : Completed with distinction",
+        ]),
+    ]
+
+    document = pymupdf.open()
+    page = document.new_page(width=595, height=842)  # A4 portrait, points
+    y = 64.0
+    for text, size in header_lines:
+        page.insert_text((56, y), text, fontsize=size)
+        y += size + 10
+    y += 8
+    for title, lines in section_blocks:
+        page.insert_text((56, y), title, fontsize=12)
+        y += 18
+        for line in lines:
+            page.insert_text((64, y), line, fontsize=9.5)
+            y += 14
+        y += 6
+    pdf_bytes = document.tobytes()
+    document.close()
+    assert pdf_bytes.startswith(b"%PDF-"), "Step 30 failed: not a PDF"
+
+    # --- 2. The production extraction chain (4-stage fallback) ---------------
+    extracted = extract_text_from_pdf(pdf_bytes)
+
+    # --- 3. Name, sections, bullets, canonical skills, contact links ---------
+    required_fragments = [
+        "ADA LOVELACE",
+        "Senior Software Engineer",
+        "ada.lovelace@example.com",
+        "+91 9078678052",
+        "Education",
+        "Experience",
+        "Projects",
+        "Technical Skills",
+        "Positions of Responsibility",
+        "Achievements",
+        "NIT Warangal",
+        "B.Tech Computer Science",
+        "CGPA: 6.15",
+        "NALCO Operations Intern",
+        "Monitored boiler operations",
+        "Drafted the daily production safety report",
+        "Briefly GenAI Assistant",
+        "https://github.com/example/briefly-genai",
+        "Python, SQL, C++",
+        "MySQL, Node.js, Power BI",
+        "General Secretary",
+        "Smart India Hackathon",
+    ]
+    for fragment in required_fragments:
+        assert fragment in extracted, (
+            f"Step 30 failed: {fragment!r} missing from extracted text"
+        )
+
+    # --- 4. Zero garbled characters ------------------------------------------
+    # No control / private-use / format glyphs anywhere (structural line breaks
+    # and tabs — the extractor's OWN separators — excepted), no replacement or
+    # FFFE sentinel: the ToUnicode text layer round-trips cleanly.
+    for char in extracted:
+        if char in "\n\t":
+            continue  # structural whitespace emitted by the extractor itself
+        category = unicodedata.category(char)
+        assert category not in {"Cc", "Co", "Cf"}, (
+            f"Step 30 failed: garbled glyph {char!r} (U+{ord(char):04X}, {category}) "
+            "in extracted text"
+        )
+    assert "\ufffe" not in extracted and "\x00" not in extracted
+
+    print(
+        f"vector PDF round-trip: {len(pdf_bytes)} bytes → {len(extracted)} chars; "
+        f"{len(required_fragments)} resume fragments verified "
+        "(name · sections · bullets · canonical skills · links) with zero "
+        "garbled glyphs"
+    )
+
+
+test_step30_vector_pdf_roundtrip_extraction()
