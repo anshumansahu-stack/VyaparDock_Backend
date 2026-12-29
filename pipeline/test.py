@@ -1116,8 +1116,15 @@ def test_step11_google_auth_vault_and_completion():
         assert redirect.status_code == 303, (
             f"Step 11 failed: redirect login {redirect.status_code}: {redirect.text}"
         )
-        assert redirect.headers["location"] == "https://vyapar-dock.vercel.app/vault", (
-            f"Step 11 failed: redirect location {redirect.headers.get('location')!r}"
+        # SESSION-TOKEN — the landing URL also carries the #token=<jwt>
+        # fragment (the strict-cookie-blocker fallback); assert the base
+        # target and the fragment separately (section 6 verifies the rest).
+        location = redirect.headers["location"]
+        assert location.split("#", 1)[0] == "https://vyapar-dock.vercel.app/vault", (
+            f"Step 11 failed: redirect location {location.split('#', 1)[0]!r}"
+        )
+        assert "#token=" in location, (
+            f"Step 11 failed: redirect location missing #token fragment: {location!r}"
         )
         assert SESSION_COOKIE_NAME in client.cookies, (
             "Step 11 failed: redirect login did not set the session cookie"
@@ -1131,6 +1138,86 @@ def test_step11_google_auth_vault_and_completion():
         ).status_code == 422, "Step 11 failed: redirect endpoint accepted a JSON body"
     os.environ.pop("FRONTEND_URL", None)
 
+    # --- 6. SESSION-TOKEN: cross-domain production cookie policy + the
+    #         Authorization: Bearer fallback. An https:// FRONTEND_URL FORCES
+    #         SameSite=None + Secure regardless of the optional JWT_COOKIE_*
+    #         flags (they are unset here on purpose); the redirect endpoint
+    #         carries a #token=<jwt> fragment; and get_current_user accepts
+    #         the Bearer header when the cross-site cookie was DROPPED by a
+    #         strict third-party-cookie browser (Safari ITP / Brave /
+    #         Incognito). Localhost dev must KEEP the lax / non-secure
+    #         defaults — the forced policy never leaks into development.
+    os.environ["FRONTEND_URL"] = "https://vyapar-dock.vercel.app"
+    os.environ.pop("JWT_COOKIE_SAMESITE", None)  # the forced policy must ignore these
+    os.environ.pop("JWT_COOKIE_SECURE", None)
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        client.cookies.clear()
+        redirect2 = client.post(
+            "/api/auth/google/redirect",
+            data={"credential": "mocked-id-token"},
+            follow_redirects=False,
+        )
+        assert redirect2.status_code == 303, (
+            f"Step 11 failed: production redirect {redirect2.status_code}: {redirect2.text}"
+        )
+        location2 = redirect2.headers["location"]
+        assert location2.startswith("https://vyapar-dock.vercel.app/vault#token="), (
+            f"Step 11 failed: production redirect fragment: {location2.split('#', 1)[0]!r}"
+        )
+        cookie_header = "; ".join(redirect2.headers.get_list("set-cookie")).lower()
+        assert "samesite=none" in cookie_header, (
+            f"Step 11 failed: production cookie not SameSite=None: {cookie_header!r}"
+        )
+        assert "secure" in cookie_header, (
+            f"Step 11 failed: production cookie missing Secure: {cookie_header!r}"
+        )
+        assert "httponly" in cookie_header and "path=/" in cookie_header, (
+            f"Step 11 failed: production cookie attributes: {cookie_header!r}"
+        )
+        # Bearer fallback — the fragment JWT authenticates /api/auth/me with
+        # NO cookie at all (the strict-third-party-cookie-browser path).
+        client.cookies.clear()
+        fragment_token = location2.split("#token=", 1)[1]
+        me_bearer = client.get(
+            "/api/auth/me", headers={"Authorization": f"Bearer {fragment_token}"}
+        )
+        assert me_bearer.status_code == 200, (
+            f"Step 11 failed: Bearer /me {me_bearer.status_code}: {me_bearer.text}"
+        )
+        assert me_bearer.json()["user"]["google_sub"] == google_payload["sub"], (
+            "Step 11 failed: Bearer /me user shape"
+        )
+        # A garbage Bearer token still 401s — the fallback is not a bypass.
+        assert client.get(
+            "/api/auth/me", headers={"Authorization": "Bearer not-a-jwt"}
+        ).status_code == 401, "Step 11 failed: garbage Bearer accepted"
+        # The Bearer path also gates the vault exactly like the cookie path.
+        assert client.get(
+            "/api/vault", headers={"Authorization": f"Bearer {fragment_token}"}
+        ).status_code == 200, "Step 11 failed: Bearer GET vault"
+    os.environ.pop("FRONTEND_URL", None)
+
+    # Localhost dev (no https:// env) keeps lax / non-secure defaults.
+    with patch.object(auth_routes, "get_database", return_value=fake_db), \
+         patch.object(auth_session, "get_database", return_value=fake_db), \
+         patch.object(vault_store, "get_database", return_value=fake_db), \
+         patch.object(auth_routes, "verify_google_id_token",
+                      return_value=copy.deepcopy(google_payload)):
+        client.cookies.clear()
+        local_login = client.post("/api/auth/google", json={"credential": "mocked-id-token"})
+        assert local_login.status_code == 200, "Step 11 failed: localhost login"
+        local_cookie = "; ".join(local_login.headers.get_list("set-cookie")).lower()
+        assert "samesite=lax" in local_cookie, (
+            f"Step 11 failed: localhost cookie not lax: {local_cookie!r}"
+        )
+        assert "secure" not in local_cookie, (
+            f"Step 11 failed: localhost cookie forced Secure: {local_cookie!r}"
+        )
+
     print(f"google baseline: firstname={personal['firstname']!r} lastname={personal['lastname']!r} "
           f"→ completion {compute_completion(first_vault)}% ({completion_band(compute_completion(first_vault))})")
     print(f"canonical vault skills: {cleaned['technicalSkills'][0]['skillList']} / "
@@ -1141,7 +1228,11 @@ def test_step11_google_auth_vault_and_completion():
     print(f"HTTP round-trip: login={login.status_code} get={fetched.status_code} "
           f"put={put.status_code} trim={trimmed.status_code} me={me.status_code} "
           f"logout={out.status_code} post-logout={client.get('/api/vault').status_code} "
-          f"redirect={redirect.status_code} → {redirect.headers['location']}")
+          f"redirect={redirect.status_code} → "
+          f"{redirect.headers['location'].split('#', 1)[0]}#token=<jwt> | "
+          f"session-token: prod-cookie=none+secure "
+          f"bearer-me={me_bearer.status_code} bearer-vault=200 "
+          f"localhost-lax={'samesite=lax' in local_cookie}")
 
 
 test_step11_google_auth_vault_and_completion()

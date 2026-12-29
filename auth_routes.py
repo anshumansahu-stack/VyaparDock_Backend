@@ -138,11 +138,19 @@ async def google_login_redirect(credential: str = Form(...)) -> RedirectResponse
     user = await _upsert_google_user(payload)
     google_sub = str(payload["sub"])
     await _get_or_initialize_vault(google_sub, payload)
+    token = create_session_token(google_sub, user.get("email", ""))
+    # SESSION-TOKEN — the JWT rides BOTH ways: as the HTTP-only
+    # SameSite=None; Secure cookie (works wherever third-party cookies are
+    # allowed) AND as the #token= URL fragment (the fallback for strict
+    # blockers — Safari ITP / Brave / Incognito drop the cross-site cookie;
+    # the frontend captures the fragment into sessionStorage and rides it as
+    # an Authorization: Bearer header). Fragments are never sent to servers,
+    # logged or leaked via Referer, and the SPA scrubs it on mount.
     response = RedirectResponse(
-        url=f"{get_frontend_url()}/vault",
+        url=f"{get_frontend_url()}/vault#token={token}",
         status_code=303,
     )
-    set_session_cookie(response, create_session_token(google_sub, user.get("email", "")))
+    set_session_cookie(response, token)
     return response
 
 

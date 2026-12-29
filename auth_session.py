@@ -84,6 +84,28 @@ def _cookie_secure() -> bool:
     return (os.getenv("JWT_COOKIE_SECURE") or "0").strip() == "1"
 
 
+def _cross_site_production() -> bool:
+    """True when the deployment serves a cross-site https:// frontend.
+
+    SESSION-TOKEN fix — in production the SPA (vyapar-dock.vercel.app) and
+    the API (vyapardock-backend.onrender.com) are DIFFERENT sites, so the
+    browser only stores/returns the session cookie when it is
+    ``SameSite=None`` + ``Secure``. Whenever FRONTEND_URL / ALLOWED_ORIGINS /
+    FRONTEND_ORIGIN contain an ``https://`` URL — or the app runs on Render
+    (``RENDER`` / ``RENDER_EXTERNAL_URL`` env) — that policy is FORCED for
+    both set and clear regardless of the optional JWT_COOKIE_SAMESITE /
+    JWT_COOKIE_SECURE flags, so a missing or misconfigured flag can never
+    silently downgrade production auth. Localhost dev keeps the
+    lax / non-secure defaults (ports never affect SameSite).
+    """
+    for var in ("FRONTEND_URL", "ALLOWED_ORIGINS", "FRONTEND_ORIGIN"):
+        if "https://" in (os.getenv(var) or ""):
+            return True
+    return bool((os.getenv("RENDER") or "").strip()) or bool(
+        (os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+    )
+
+
 def create_session_token(google_sub: str, email: str) -> str:
     """Sign a stateless HS256 session token (``sub`` = google_sub, 7-day TTL)."""
     secret = get_jwt_secret()
@@ -103,9 +125,21 @@ def create_session_token(google_sub: str, email: str) -> str:
 
 
 def read_session_token(request: Request) -> Optional[Dict[str, Any]]:
-    """Verify + decode the session cookie; ``None`` when missing/invalid/expired."""
+    """Verify + decode the session token; ``None`` when missing/invalid/expired.
+
+    SESSION-TOKEN fix — the token is read from the HTTP-only cookie FIRST and
+    falls back to an ``Authorization: Bearer <jwt>`` header. Strict
+    third-party-cookie browsers (Safari ITP / Brave / Incognito) drop the
+    cross-site cookie between the API and the SPA; the frontend captures the
+    ``/vault#token=<jwt>`` fragment the redirect endpoint appends into
+    sessionStorage and rides it as a Bearer header (utils/authToken.js).
+    """
     secret = get_jwt_secret()
     token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        scheme, _, bearer = (request.headers.get("authorization") or "").partition(" ")
+        if scheme.lower() == "bearer" and bearer.strip():
+            token = bearer.strip()
     if not secret or not token:
         return None
     try:
@@ -115,26 +149,35 @@ def read_session_token(request: Request) -> Optional[Dict[str, Any]]:
 
 
 def set_session_cookie(response: Response, token: str) -> None:
-    """Attach the HTTP-only, SameSite session cookie to an outgoing response."""
+    """Attach the HTTP-only session cookie (``path="/"``) to an outgoing
+    response.
+
+    Cross-site production (https:// frontend or Render) FORCES
+    ``SameSite=None`` + ``Secure`` regardless of the optional JWT_COOKIE_*
+    flags; localhost dev honours them (lax / non-secure defaults).
+    """
+    forced = _cross_site_production()
     response.set_cookie(
         SESSION_COOKIE_NAME,
         token,
         max_age=SESSION_TTL_DAYS * 24 * 3600,
         path="/",
         httponly=True,
-        samesite=_cookie_samesite(),
-        secure=_cookie_secure(),
+        samesite="none" if forced else _cookie_samesite(),
+        secure=True if forced else _cookie_secure(),
     )
 
 
 def clear_session_cookie(response: Response) -> None:
-    """Expire + clear the session cookie (matching attributes)."""
+    """Expire + clear the session cookie (attributes MUST match the set
+    policy — the same forced cross-site production rule)."""
+    forced = _cross_site_production()
     response.delete_cookie(
         SESSION_COOKIE_NAME,
         path="/",
         httponly=True,
-        samesite=_cookie_samesite(),
-        secure=_cookie_secure(),
+        samesite="none" if forced else _cookie_samesite(),
+        secure=True if forced else _cookie_secure(),
     )
 
 
